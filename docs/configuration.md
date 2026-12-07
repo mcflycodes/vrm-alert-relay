@@ -1,6 +1,6 @@
 # Configuration reference
 
-**Updated:** 2026-10-12
+**Updated:** 2026-12-06
 
 VRM Alert Relay is an unofficial, independent project. It is not affiliated with, sponsored by, or endorsed by Victron Energy.
 
@@ -205,7 +205,7 @@ A measurement that matches no record, or more than one, produces no sample and m
 How the timing settings work:
 
 - **Escalation:** one notification per escalation into a level. Jumping several levels in one poll sends one notification, for the highest level reached.
-- **Hysteresis and clearing:** a level clears only after the value has gone back past `threshold - hysteresis` (rising) or `threshold + hysteresis` (falling) for `clear_after_samples` consecutive samples. With `hysteresis: 0`, a value hovering at a threshold clears and re-triggers repeatedly, held back only by the cooldown, so set a non-zero hysteresis.
+- **Hysteresis and clearing:** a level clears only after the value has gone back past `threshold - hysteresis` (rising) or `threshold + hysteresis` (falling) for `clear_after_samples` consecutive samples. With `hysteresis: 0`, a value hovering at a threshold clears and re-triggers repeatedly, held back only by the cooldown, so set a non-zero hysteresis. `clear_after_samples` counts new readings, not polls: a reading VRM has already returned does not count again, so the time it takes depends on the GX device's VRM log interval (15 samples is about 15 minutes at a 1-minute interval, about 2.5 hours at 10 minutes). A reading that falls back past the threshold-plus-hysteresis line restarts the count.
 - **Reminders:** while the rule stays at its **highest** level, a reminder goes out every `reminder_interval_minutes`, at most `reminder_max` times per episode.
 - **Stale data:** once a rule has had a sample, it reports stale data when its newest sample is older than `stale_after_minutes`, and "data restored" when samples return. The default of 35 minutes is two default GX log intervals plus margin; [vrm-credentials.md](vrm-credentials.md#how-fresh-is-the-data) explains how to tune it. With `stale_notify: false` both are still detected and logged, but not sent, including any queued before a restart.
 
@@ -233,6 +233,30 @@ rules:
     hysteresis: 1.0 # °C
     recipients: [owner_sms]
 ```
+
+### Example: freeze watch
+
+One text when an outdoor temperature drops below freezing, a follow-up once a day while it stays there, and one text when it has warmed back up for a while:
+
+```yaml
+rules:
+  - id: outside-cold
+    installation: cabin
+    measurement: {code: tsT, instance: 20}
+    direction: falling
+    display_unit: degF
+    levels:
+      - name: alarm
+        threshold: -1.111 # °C, 30 °F
+    hysteresis: 1.111 # clears above 0 °C, 32 °F
+    clear_after_samples: 15 # about 15 minutes above 32 °F at a 1-minute GX log interval
+    reminder_interval_minutes: 1440 # one follow-up every 24 hours while still below
+    reminder_max: 20 # the maximum; follow-ups stop after 20 days, the recovery still comes
+    recovery_notify: true # "back to normal" once it has cleared
+    recipients: [owner_sms]
+```
+
+`clear_after_samples` keeps a temperature hovering around freezing from sending an alarm and a recovery every few minutes; the cooldown (`cooldown_minutes`, default 15) limits how soon the alarm can repeat after a recovery.
 
 ### Message templates
 
