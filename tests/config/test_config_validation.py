@@ -953,3 +953,52 @@ def test_python_objects_validate_directly(config_data: Data, parse: Parse) -> No
     recipient = VoipmsRecipient.model_validate({"provider": "voipms", "phone": phone})
     assert recipient.phone is phone
     assert rebuilt.providers.is_enabled("log") is True
+
+
+# The VoIP.ms response wait ---------------------------------------------------
+
+
+def test_voipms_response_timeout_defaults_to_90(config_data: Data, parse: Parse) -> None:
+    assert "response_timeout_seconds" not in config_data["providers"]["voipms"]
+    assert parse(config_data).providers.voipms.response_timeout_seconds == 90
+    del config_data["providers"]["voipms"]
+    config_data["recipients"] = {"audit": {"provider": "log"}}
+    for rule in config_data["rules"]:
+        rule["recipients"] = ["audit"]
+    assert parse(config_data).providers.voipms.response_timeout_seconds == 90
+
+
+@pytest.mark.parametrize("seconds", [10, 120])
+def test_voipms_response_timeout_bounds_are_inclusive(
+    config_data: Data, parse: Parse, seconds: int
+) -> None:
+    config_data["providers"]["voipms"]["response_timeout_seconds"] = seconds
+    assert parse(config_data).providers.voipms.response_timeout_seconds == seconds
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        (9, "must be at least 10"),
+        (121, "must be at most 120"),
+        (True, "must be a whole number"),
+        ("90", "must be a whole number"),
+        (90.0, "must be a whole number"),
+        (45.5, "must be a whole number"),
+        (None, "must be a whole number"),
+    ],
+)
+def test_invalid_voipms_response_timeout_is_rejected_with_fixed_text(
+    config_data: Data, problems: Problems, value: object, message: str
+) -> None:
+    config_data["providers"]["voipms"]["response_timeout_seconds"] = value
+    (problem,) = problems(config_data)
+    assert problem.startswith(f"providers.voipms.response_timeout_seconds: {message}")
+
+
+@pytest.mark.parametrize("provider", ["homeassistant", "webhook"])
+def test_other_providers_have_no_response_timeout(
+    config_data: Data, problems: Problems, provider: str
+) -> None:
+    config_data["providers"][provider]["response_timeout_seconds"] = 90
+    assert problems(config_data)

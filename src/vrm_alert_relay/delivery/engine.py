@@ -16,7 +16,8 @@ Life of a delivery, one per (event_id, recipient):
 * An ``AMBIGUOUS`` record, or an ``IN_FLIGHT`` one found at startup (a crash
   mid-send), is reconciled with the provider before any retry when the
   provider supports a lookup; otherwise, or when the lookup cannot tell, it is
-  retried. A rare duplicate after a crash is accepted.
+  retried. A rare duplicate after a crash is accepted. If the interrupted
+  attempt was the last one allowed, one more is granted, once per delivery.
 * When the cap has no free slot, a real delivery becomes ``SUPPRESSED`` and is
   counted. One aggregate "N alerts held back" summary goes to the system
   recipients, at most one per ``summary_interval``: when no real alert is
@@ -240,6 +241,8 @@ class DeliveryEngine:
         self._records: dict[DeliveryKey, DeliveryRecord] = {}
         self._active: set[DeliveryKey] = set()
         self._due: dict[DeliveryKey, float] = {}
+        # As first taken into memory; a record changed since is another object.
+        self._inferred: dict[DeliveryKey, DeliveryRecord] = {}
         self._dirty_records: set[DeliveryKey] = set()
         self._journaled: dict[DeliveryKey, DeliveryRecord] = {}
         self._rule_states: dict[str, RuleState] = {}
@@ -317,7 +320,15 @@ class DeliveryEngine:
     def _adopt(self, record: DeliveryRecord, wall: datetime, mono: float) -> bool:
         """Take a stored record into memory; True if it was interrupted mid-send."""
         current = self._records.get(record.key)
-        if current is not None and current.progress() >= record.progress():
+        # A stored outcome beats an interruption that was only inferred, from an
+        # older copy of the same attempt, unless that was acted on since.
+        settled = (
+            current is not None
+            and current is self._inferred.get(record.key)
+            and record.attempts == current.attempts
+            and record.status is not DeliveryStatus.IN_FLIGHT
+        )
+        if current is not None and not settled and current.progress() >= record.progress():
             return False
         if record.kind is DeliveryKind.NOTICE:
             # History only: a storage notice is never sent again after a restart.
@@ -328,11 +339,25 @@ class DeliveryEngine:
             return False
         if record.status is DeliveryStatus.IN_FLIGHT:
             # The process stopped between recording the attempt and its
-            # outcome: the message may or may not have been sent.
-            self._put(replace(record, status=DeliveryStatus.AMBIGUOUS, next_attempt_at=wall), mono)
+            # outcome: the message may or may not have been sent. If that was
+            # the last allowed attempt, it is owed one more, or the alert could
+            # be lost. Only at the ceiling, never above it, so a crash during
+            # the extra attempt grants no other.
+            inferred = replace(
+                record,
+                status=DeliveryStatus.AMBIGUOUS,
+                next_attempt_at=wall,
+                recovered=record.attempts == self._retry.max_attempts,
+            )
+            self._put(inferred, mono)
+            self._inferred[record.key] = inferred
             return True
         self._records[record.key] = record
-        if not record.status.terminal:
+        if record.status.terminal:
+            # It may have been queued from an older copy.
+            self._active.discard(record.key)
+            self._due.pop(record.key, None)
+        else:
             self._active.add(record.key)
             self._due[record.key] = self._restored_due(record, wall, mono)
         return False
@@ -704,7 +729,8 @@ class DeliveryEngine:
             report.reconciled += 1
             return
         if record.attempts >= self._retry.max_attempts and not record.recovered:
-            # A delivery recovered from a corrupt row is owed one retry first.
+            # A delivery recovered from a corrupt row, or interrupted during its
+            # last allowed attempt, is owed one retry first.
             self._finish(record, DeliveryStatus.FAILED)
             report.failed += 1
             logger.error(

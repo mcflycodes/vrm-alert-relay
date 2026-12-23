@@ -17,6 +17,11 @@ unreadable body or a failure after the request was sent is ``AMBIGUOUS``.
 ``getSMS``. Only an exact match on the message ID counts as delivered; without
 an ID, only a definitive empty result counts as not delivered, and anything
 else is unknown, so the engine retries within its bounds.
+
+VoIP.ms can take well over ten seconds to answer a call it has accepted, and
+an answer that comes too late takes the message ID with it. Its client
+therefore waits as long as ``response_timeout_seconds`` allows; see
+:func:`voipms_timeouts`.
 """
 
 from __future__ import annotations
@@ -30,7 +35,7 @@ from vrm_alert_relay.config import VoipmsRecipient
 from vrm_alert_relay.config.models import DEFAULT_VOIPMS_BASE_URL
 from vrm_alert_relay.delivery.protocol import ReconcileStatus, SendResult, SendStatus
 from vrm_alert_relay.logs.redaction import SecretRegistry, register_secret
-from vrm_alert_relay.net import Endpoint, HttpDecodeError, HttpError
+from vrm_alert_relay.net import Endpoint, HttpDecodeError, HttpError, Timeouts
 from vrm_alert_relay.providers._display import describe_recipient
 from vrm_alert_relay.providers._http import (
     AMBIGUOUS,
@@ -52,10 +57,15 @@ __all__ = [
     "RETRYABLE_STATUSES",
     "VoipmsSmsProvider",
     "sms_text",
+    "voipms_timeouts",
 ]
 
 MAX_SMS_CHARS: Final = 160
 MAX_RESPONSE_BYTES: Final = 256 * 1024
+PRE_RESPONSE_SECONDS: Final = 60.0
+"""Room in the request deadline for name resolution, several connect attempts,
+the TLS handshake and sending, each with its own shorter timeout. The full
+response wait is available when these take no longer than this together."""
 RECONCILE_LIMIT: Final = 100
 """The most ``getSMS`` records requested, and examined, per lookup."""
 RECONCILE_BEFORE: Final = timedelta(minutes=10)
@@ -91,6 +101,16 @@ _MESSAGE_ID: Final = re.compile(r"[0-9]{1,20}")
 _SENT_TYPE: Final = "0"
 
 _log = logging.getLogger(__name__)
+
+
+def voipms_timeouts(response_seconds: int) -> Timeouts:
+    """Timeouts that wait up to ``response_seconds`` for VoIP.ms to answer a call.
+
+    The deadline for the whole request adds :data:`PRE_RESPONSE_SECONDS`. The
+    full wait is available when connecting and sending take no more than that;
+    beyond it, the deadline shortens the wait.
+    """
+    return Timeouts(read=response_seconds, deadline=PRE_RESPONSE_SECONDS + response_seconds)
 
 
 def sms_text(text: str) -> str:

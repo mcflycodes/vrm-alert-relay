@@ -94,6 +94,11 @@ providers:
     password_file: /run/secrets/voipms_api_password
     # The SMS-enabled VoIP.ms DID that messages are sent from.
     did: "202-555-0100"
+    # How long to wait for VoIP.ms to answer each call, in seconds (default 90,
+    # 10 to 120). It does not delay a normal alert: the message is handed over
+    # at once, and only the confirmation is waited for. Too low a value risks
+    # duplicate texts. VRM is not polled while a call is waiting.
+    response_timeout_seconds: 90
   homeassistant:
     enabled: false
     # Your Home Assistant URL. Private-network addresses are allowed.
