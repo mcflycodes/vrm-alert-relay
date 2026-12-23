@@ -53,9 +53,14 @@ services:
     # SQLite's temporary files.
 
     # Shutdown: SIGTERM lets the current poll cycle finish (its HTTP calls are
-    # bounded by timeouts), then state is written and the store closed.
+    # bounded by timeouts), then state is written and the store closed. The
+    # longest single call is 180 seconds: VoIP.ms at the highest
+    # response_timeout_seconds (120), plus up to 60 to connect and send. The
+    # rest is for writing state. Several slow calls in one cycle can take longer
+    # than this; the container is then killed. The messages are already stored,
+    # and are sent after the restart within the global cap and the retry limit.
     stop_signal: SIGTERM
-    stop_grace_period: 60s
+    stop_grace_period: 210s
 
     # One small Python process: generous for up to 50 installations.
     mem_limit: 256m

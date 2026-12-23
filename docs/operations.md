@@ -1,6 +1,6 @@
 # Running VRM Alert Relay
 
-**Updated:** 2026-10-12
+**Updated:** 2026-12-23
 
 VRM Alert Relay is an unofficial, independent project. It is not affiliated with, sponsored by, or endorsed by Victron Energy.
 
@@ -37,7 +37,7 @@ A flag wins over its environment variable. The container image runs `run` by def
 
 The relay reads its configuration only at startup, so restart it after every change. With Docker Compose, apply the change with `docker compose up -d --force-recreate`, not `docker compose restart`: a single-file bind mount of `config.yaml` follows the file's original inode, and editors, `sudoedit` and `sed -i` replace the file with a new one, so a restarted container can keep reading the old version ([deploy-docker.md](deploy-docker.md#applying-a-configuration-change)).
 
-`service.started` and the health document carry a `config_fingerprint`: the first 16 hex characters of a SHA-256 over every rule's alerting settings (installation, measurement, direction, levels and thresholds, hysteresis, `clear_after_samples`, `recovery_notify`, cooldown, reminders, `stale_after_minutes`, `stale_notify`, `display_unit` and recipient names) and which providers and sending are enabled. A recipient name with five or more digits counts only by its position (`[#3]`), as `check-config` shows it. Compare the fingerprint before and after a change to confirm the relay loaded the new file. It is derived from no phone number, DID, URL, secret or secret file. If it cannot be computed it reads `unavailable`; like every visibility record, it never stops the relay, and a log record that fails to write is dropped rather than delaying a cycle.
+`service.started` and the health document carry a `config_fingerprint`: the first 16 hex characters of a SHA-256 over every rule's alerting settings (installation, measurement, direction, levels and thresholds, hysteresis, `clear_after_samples`, `recovery_notify`, cooldown, reminders, `stale_after_minutes`, `stale_notify`, `display_unit` and recipient names) and which providers and sending are enabled. A recipient name with five or more digits counts only by its position (`[#3]`), as `check-config` shows it. Compare the fingerprint before and after a change to confirm the relay loaded the new file. It does not cover settings that decide neither when nor to whom the relay alerts, such as `providers.voipms.response_timeout_seconds`, and it is derived from no phone number, DID, URL, secret or secret file. If it cannot be computed it reads `unavailable`; like every visibility record, it never stops the relay, and a log record that fails to write is dropped rather than delaying a cycle.
 - **`check-config`** validates the configuration and the secret files it references, without contacting any service, and prints a report. Recipient names that look like phone numbers (five or more digits) are shown by position, such as `[#3]`, everywhere the relay prints or logs a recipient name. `--structure-only` skips the secret files; its result is never "ready".
 - **`test-notification --recipient NAME`** sends one test message to one configured recipient and prints the outcome. It sends only when you run it, goes through the delivery engine like any alert (so the global cap, dry-run routing, attempt records and reconciliation all apply), and sends nothing else that is waiting. While sending is disabled for the recipient's provider, the message is only written to the log. It needs the state directory, so stop the relay first: a running relay holds the directory's lock.
 
@@ -48,6 +48,8 @@ The state directory must be on a local filesystem, owned by the relay user and w
 A directory the relay cannot write leaves it running and alerting from memory, with `state_persistence.healthy` false and a storage notice to the system recipients. A directory that group or others can write draws a warning in the log.
 
 Release 0.1.1 upgrades the state database's format (schema version 2) the first time it starts; 0.1.0 cannot read the upgraded database. Take a backup before upgrading so that a [rollback](deploy-docker.md#rollback) is possible.
+
+Release 0.1.3 waits longer for VoIP.ms, so stopping the relay can take longer. In your own copy of the Compose file, raise `stop_grace_period` from `60s` to `210s`. The state database's format is unchanged.
 
 ### Exit codes
 
@@ -73,9 +75,9 @@ Each cycle:
 
 Each cycle ends with a `relay.cycle` record counting installations fetched and failed, events, queued and sent messages, and `held`: rules whose escalation the cooldown is holding back. A held escalation sends nothing yet, so it is also logged on its own: `relay.escalation_held` names the rule, the level and when the cooldown expires (`cooldown_expires_at`), and `relay.escalation_released` follows when it is sent (`notified: true`) or ends without a message, for example because the value recovered first (`notified: false`).
 
-**Alert latency** is bounded by the GX device's VRM log interval, not by the relay: the relay can only evaluate samples VRM already has, so a change on site can take up to one log interval (15 minutes by default) plus one poll interval to reach a rule. Shorten the log interval on the GX device (**Settings → VRM online portal → Log interval**) for faster alerts; [vrm-credentials.md](vrm-credentials.md#how-fresh-is-the-data) covers the trade-offs and the matching `stale_after_minutes`.
+**Alert latency** depends mostly on the GX device's VRM log interval: the relay can only evaluate samples VRM already has, so a change on site reaches a rule at the first poll after the GX device has logged it. That is usually within one log interval (15 minutes by default) plus one poll interval. A slow send delays the next poll, and so adds to this: up to 150 seconds for each VoIP.ms call that gets no answer, with the default settings ([voipms.md](voipms.md#how-long-to-wait-for-an-answer)). Shorten the log interval on the GX device (**Settings → VRM online portal → Log interval**) for faster alerts; [vrm-credentials.md](vrm-credentials.md#how-fresh-is-the-data) covers the trade-offs and the matching `stale_after_minutes`.
 
-Cycles start the configured `vrm.poll_interval` apart, plus up to 10% random jitter, so never more often than the interval. A long cycle is followed by the next one at once. VRM backoff (on errors, 429 `Retry-After`, and the hourly retry after a 401 or 403) is per site and enforced by the VRM adapter: while a site backs off, cycles skip its request but still check staleness, monitoring and pending deliveries.
+Cycles start the configured `vrm.poll_interval` apart, plus up to 10% random jitter, so never more often than the interval. A long cycle is followed by the next one at once. Messages are sent one at a time inside the cycle, so polling, reminders and health updates wait while a send is waiting for its answer. Each due VoIP.ms message can hold the cycle for up to 150 seconds with the default `providers.voipms.response_timeout_seconds` (180 at its maximum), or twice that when a retry is looked up first. VRM backoff (on errors, 429 `Retry-After`, and the hourly retry after a 401 or 403) is per site and enforced by the VRM adapter: while a site backs off, cycles skip its request but still check staleness, monitoring and pending deliveries.
 
 A failure inside a cycle never stops the relay. An unexpected error from the poll counts as a failed poll of every installation; an error evaluating one rule is retried from fresh rule state (which may repeat an active alert, never lose one); an error rendering a level message falls back to the default text; an error evaluating the installations' monitors skips them for that cycle, logs `relay.monitoring_error`, and shows as `monitoring.last_cycle_failed` in health, while the rules' alerts from the same cycle are still queued and sent. A log handler that fails does not stop a cycle at the monitoring notices, the stale-data records of rules with `stale_notify: false`, the `delivery.suppressed_by_config` records, or the cycle's own summary records: those are dropped if they cannot be written.
 
@@ -87,7 +89,7 @@ Both opt-outs (`stale_notify: false` and `system_recipients: []`) also apply to 
 
 Messages queued by 0.1.0 did not store what they report. A queued rate-limit summary or storage notice is still recognised as a system message and follows `system_recipients`, but a queued rule message is not: it could be an alarm, and the relay does not guess from its text. This is an accepted upgrade limitation: rule messages queued by 0.1.0 and still pending at the upgrade are delivered once, even if they are stale or restored messages that the new configuration only logs. To avoid them, let the queue drain before you upgrade (health shows `delivery.queued: 0`), or keep sending disabled (`sending.enabled: false`) for the first cycle after the upgrade, which writes everything still queued to the log instead, alarms included.
 
-**Shutdown:** SIGTERM or SIGINT lets the cycle in progress finish (its HTTP calls are bounded by timeouts), then the relay stops the health endpoint, writes pending state and closes the state store.
+**Shutdown:** SIGTERM or SIGINT lets the cycle in progress finish (its HTTP calls are bounded by timeouts), then the relay stops the health endpoint, writes pending state and closes the state store. The Compose example allows 210 seconds for this (`stop_grace_period`), which covers the longest single VoIP.ms call and writing state, but not several slow sends in one cycle. Unless state storage is failing, a relay killed before it finishes keeps the record of every alert that it had queued, because each is stored before any is sent. Whether each one is then sent after the restart is subject to the global cap and the retry limit, as always. The one that was being sent is looked up first, and sent again if it cannot be confirmed, so it may arrive twice; if that was its last allowed attempt, it gets one more. The interrupted attempt and its retry each use a slot in the cap, so with a very small cap a message queued behind them can be held back, and is then counted in the next summary.
 
 ## Monitoring degraded and restored
 
@@ -113,13 +115,13 @@ One "degraded" goes out per outage and one "restored" when it ends. Both the out
 
 Enable it with `health.enabled: true`. It listens on `health.bind` (default `127.0.0.1`, loopback) and `health.port` (default 8080). `check-config` warns when the address is not loopback. If the port cannot be bound, the relay logs an error and keeps running without it. In a container, loopback is the container's own: [deploy-docker.md](deploy-docker.md#optional-health-endpoint) shows how to check or reach it.
 
-`GET /health` (or `/`) returns a small JSON document, always with status 200: the endpoint is informational, not a gate. `HEAD` returns the headers only, other paths 404, other methods 501. No CORS headers are sent and requests are not logged. The document holds no secrets, recipient names or addresses, installation or site ids, or message text. It is refreshed after every cycle. Its `status` is `starting` until the first cycle completes, and never `ok` before then.
+`GET /health` (or `/`) returns a small JSON document, always with status 200: the endpoint is informational, not a gate. `HEAD` returns the headers only, other paths 404, other methods 501. No CORS headers are sent and requests are not logged. The document holds no secrets, recipient names or addresses, installation or site ids, or message text. It is refreshed after every cycle, so while a slow send holds a cycle it still shows the previous one; allow for several minutes before treating an old `last_cycle_at` as a failure. Its `status` is `starting` until the first cycle completes, and never `ok` before then.
 
 ```json
 {
   "schema": 1,
   "status": "ok",
-  "version": "0.1.1",
+  "version": "0.1.3",
   "dry_run": true,
   "config_fingerprint": "3f9a1c0b7d2e4a58",
   "started_at": "2026-01-15T12:00:00+00:00",
