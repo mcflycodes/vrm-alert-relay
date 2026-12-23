@@ -14,23 +14,33 @@ VoIP.ms reports errors as HTTP 200 with a JSON ``status`` other than
 unreadable body or a failure after the request was sent is ``AMBIGUOUS``.
 
 :meth:`VoipmsSmsProvider.reconcile` looks an ambiguous attempt up with
-``getSMS``. Only an exact match on the message ID counts as delivered; without
-an ID, only a definitive empty result counts as not delivered, and anything
-else is unknown, so the engine retries within its bounds.
+``getSMS``. With a message ID, only an exact match on it counts as delivered.
+A send that timed out has no ID, because the ID was in the answer that never
+came. Such a message is recognised by its route, its exact text and its date:
+it must not be older than the delivery's first attempt, so an earlier message
+with the same text never counts (ADR 0005). A definitive empty result counts
+as not delivered, and anything else is unknown, so the engine retries within
+its bounds.
+
+VoIP.ms can take well over ten seconds to answer a call it has accepted, so
+its client waits as long as ``response_timeout_seconds`` allows; see
+:func:`voipms_timeouts`.
 """
 
 from __future__ import annotations
 
+import html
 import logging
 import re
-from datetime import UTC, timedelta
+import unicodedata
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Final
 
 from vrm_alert_relay.config import VoipmsRecipient
 from vrm_alert_relay.config.models import DEFAULT_VOIPMS_BASE_URL
 from vrm_alert_relay.delivery.protocol import ReconcileStatus, SendResult, SendStatus
 from vrm_alert_relay.logs.redaction import SecretRegistry, register_secret
-from vrm_alert_relay.net import Endpoint, HttpDecodeError, HttpError
+from vrm_alert_relay.net import Endpoint, HttpDecodeError, HttpError, Timeouts
 from vrm_alert_relay.providers._display import describe_recipient
 from vrm_alert_relay.providers._http import (
     AMBIGUOUS,
@@ -52,15 +62,21 @@ __all__ = [
     "RETRYABLE_STATUSES",
     "VoipmsSmsProvider",
     "sms_text",
+    "voipms_timeouts",
 ]
 
 MAX_SMS_CHARS: Final = 160
 MAX_RESPONSE_BYTES: Final = 256 * 1024
 RECONCILE_LIMIT: Final = 100
 """The most ``getSMS`` records requested, and examined, per lookup."""
-RECONCILE_BEFORE: Final = timedelta(minutes=10)
+RECONCILE_BEFORE: Final = timedelta(days=1)
 RECONCILE_AFTER: Final = timedelta(hours=6)
-"""Without a message ID, the lookup covers the dates of this window around the attempt."""
+"""Without a message ID, the lookup covers the dates from this long before the
+first attempt until this long after the latest. The margins allow for VoIP.ms
+filtering by the dates of another time zone; they do not widen what matches."""
+CLOCK_SKEW: Final = timedelta(seconds=30)
+"""How much earlier than the first attempt a matching record may be dated: room
+for the two clocks to differ, and for VoIP.ms's dates being whole seconds."""
 
 NON_RETRYABLE_STATUSES: Final = frozenset(
     {
@@ -89,8 +105,18 @@ _SUCCESS: Final = "success"
 _NO_SMS: Final = "no_sms"
 _MESSAGE_ID: Final = re.compile(r"[0-9]{1,20}")
 _SENT_TYPE: Final = "0"
+_DATE: Final = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}")
 
 _log = logging.getLogger(__name__)
+
+
+def voipms_timeouts(response_seconds: int) -> Timeouts:
+    """Timeouts that wait up to ``response_seconds`` for VoIP.ms to answer a call.
+
+    The deadline for the whole request adds the usual one on top, so the time
+    spent connecting and sending never cuts that wait short.
+    """
+    return Timeouts(read=response_seconds, deadline=Timeouts().deadline + response_seconds)
 
 
 def sms_text(text: str) -> str:
@@ -111,6 +137,35 @@ def _message_id(value: object) -> str | None:
     if isinstance(value, str) and _MESSAGE_ID.fullmatch(value):
         return value
     return None
+
+
+def _record_time(value: object) -> datetime | None:
+    """A record's ``date``, such as ``2026-01-15 12:00:05``, or ``None`` if it is not one.
+
+    It is in UTC, because every lookup asks for ``timezone=0``.
+    """
+    if not isinstance(value, str) or not _DATE.fullmatch(value):
+        return None
+    try:
+        return datetime.fromisoformat(value).replace(tzinfo=UTC)
+    except ValueError:
+        return None
+
+
+def _same_text(value: object, submitted: str) -> bool:
+    """Whether a record's ``message`` is the submitted text.
+
+    The comparison is exact, except that the record may encode the same
+    characters as HTML entities (``&deg;``) or in a canonically equivalent
+    Unicode form. Nothing else is folded: not case, spacing or lookalikes.
+    """
+    if not isinstance(value, str):
+        return False
+    expected = unicodedata.normalize("NFC", submitted)
+    return expected in {
+        unicodedata.normalize("NFC", value),
+        unicodedata.normalize("NFC", html.unescape(value)),
+    }
 
 
 def _status_of(payload: object) -> str | None:
@@ -207,12 +262,17 @@ class VoipmsSmsProvider:
     def reconcile(self, query: ReconcileQuery) -> ReconcileStatus:
         """Look up an ambiguous attempt.
 
-        ``DELIVERED`` only when ``getSMS`` returns a record with exactly the
-        provider message ID of the attempt, sent from the DID to this
-        recipient. Without an ID, a definitive empty result (``no_sms``) for
-        the window around the attempt is ``NOT_DELIVERED``; anything else,
-        including a record with the same text, is ``UNKNOWN``, because an
-        earlier, distinct message with the same text cannot be told apart.
+        With a provider message ID, ``DELIVERED`` only when ``getSMS`` returns
+        a record with exactly that ID, sent from the DID to this recipient.
+
+        Without one, ``DELIVERED`` only when it returns a message sent from
+        the DID to this recipient with exactly the submitted text, dated no
+        earlier than the delivery's first attempt (less :data:`CLOCK_SKEW`)
+        and not known to be another delivery's. Every attempt submits the
+        same text, so a match on an earlier attempt counts too. A definitive
+        empty result (``no_sms``) is ``NOT_DELIVERED``.
+
+        Anything else is ``UNKNOWN``.
         """
         recipient = query.recipient
         if not isinstance(recipient, VoipmsRecipient):
@@ -228,9 +288,10 @@ class VoipmsSmsProvider:
         if known_id is not None:
             arguments["sms"] = known_id
         else:
-            attempted = query.attempted_at.astimezone(UTC)
-            arguments["from"] = (attempted - RECONCILE_BEFORE).date().isoformat()
-            arguments["to"] = (attempted + RECONCILE_AFTER).date().isoformat()
+            latest = query.attempted_at.astimezone(UTC)
+            first = (query.first_attempted_at or latest).astimezone(UTC)
+            arguments["from"] = (min(first, latest) - RECONCILE_BEFORE).date().isoformat()
+            arguments["to"] = (max(first, latest) + RECONCILE_AFTER).date().isoformat()
         try:
             payload = self._call("getSMS", arguments)
         except HttpError:
@@ -244,7 +305,7 @@ class VoipmsSmsProvider:
         if status != _SUCCESS or not isinstance(records, list):
             return self._log_reconcile(query, ReconcileStatus.UNKNOWN, _known(status))
         if known_id is None:
-            return self._log_reconcile(query, ReconcileStatus.UNKNOWN, "no_message_id")
+            return self._log_reconcile(query, *self._find_text(records, recipient, query))
         return self._log_reconcile(query, *self._find_id(records, recipient, known_id))
 
     def _find_id(
@@ -256,6 +317,31 @@ class VoipmsSmsProvider:
                     return ReconcileStatus.DELIVERED, "id_match"
                 return ReconcileStatus.UNKNOWN, "id_route_mismatch"
         return ReconcileStatus.UNKNOWN, "id_not_found"
+
+    def _find_text(
+        self, records: list[object], recipient: VoipmsRecipient, query: ReconcileQuery
+    ) -> tuple[ReconcileStatus, str]:
+        if query.first_attempted_at is None:
+            return ReconcileStatus.UNKNOWN, "attempt_time_unknown"
+        earliest = query.first_attempted_at - CLOCK_SKEW
+        submitted = sms_text(query.message.text)
+        reason = "text_not_found"
+        for record in records[:RECONCILE_LIMIT]:
+            if (
+                not isinstance(record, dict)
+                or not self._same_route(record, recipient)
+                or not _same_text(record.get("message"), submitted)
+                or _message_id(record.get("id")) in query.other_message_ids
+            ):
+                continue
+            sent_at = _record_time(record.get("date"))
+            if sent_at is None:
+                reason = "text_undated"
+            elif sent_at < earliest:
+                reason = "text_too_early"
+            else:
+                return ReconcileStatus.DELIVERED, "text_match"
+        return ReconcileStatus.UNKNOWN, reason
 
     def _same_route(self, record: Mapping[object, object], recipient: VoipmsRecipient) -> bool:
         """Whether the record is outbound from the DID to the recipient.

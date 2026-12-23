@@ -177,6 +177,7 @@ class VoipmsProvider(_Model):
     username_file: SecretPath | None = None
     password_file: SecretPath | None = None
     did: PhoneNumber | None = None
+    response_timeout_seconds: int = Field(default=90, ge=10, le=120)
 
 
 _PLAIN_HTTP_MESSAGE = (

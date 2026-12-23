@@ -149,7 +149,10 @@ _FIELD = re.compile(rb'name="([a-z_]+)"\r\n\r\n([^\r]*)\r\n')
 
 @dataclass
 class FakeVoipms:
-    """The VoIP.ms REST API: scripted ``sendSMS`` and ``getSMS`` answers."""
+    """The VoIP.ms REST API: scripted ``sendSMS`` and ``getSMS`` answers.
+
+    An answer may be a function of the call's fields, which may raise.
+    """
 
     sends: deque[Any] = field(default_factory=deque)
     lookups: deque[Any] = field(default_factory=deque)
@@ -169,6 +172,8 @@ class FakeVoipms:
             answer = {"status": "success", "sms": self.next_id}
         else:
             answer = {"status": "no_sms"}
+        if callable(answer):
+            answer = answer(fields)
         if isinstance(answer, int):
             return respond(request, answer, {})
         return respond(request, 200, answer)

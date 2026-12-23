@@ -353,6 +353,7 @@ def test_provider_message_id_is_kept_when_a_retry_reports_none(tmp_path: Path) -
         clock.advance(timedelta(minutes=5))
     assert [q.provider_message_id for q in provider.queries] == ["provider-id-1"] * 2
     assert [q.attempted_at for q in provider.queries] == [BASE, BASE + timedelta(minutes=5)]
+    assert [q.first_attempted_at for q in provider.queries] == [BASE, BASE]
 
 
 def test_reconcile_falls_back_to_creation_time_without_an_attempt_time(tmp_path: Path) -> None:

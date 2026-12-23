@@ -7,7 +7,16 @@ from typing import Any
 import pytest
 import trustme
 import yaml
-from provider_helpers import HA_TOKEN, VOIPMS_PASSWORD, VOIPMS_USER, WEBHOOK_SECRET, secret
+from provider_helpers import (
+    HA_TOKEN,
+    MESSAGE,
+    SMS,
+    VOIPMS_PASSWORD,
+    VOIPMS_USER,
+    WEBHOOK_SECRET,
+    StubTransport,
+    secret,
+)
 
 from vrm_alert_relay.config import DeliveryMode, RelayConfig, RelaySecrets, parse_config
 from vrm_alert_relay.logs.redaction import SecretRegistry
@@ -239,3 +248,42 @@ def test_provider_set_close_closes_every_client(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(SafeHttpClient, "close", spy)
     built.close()
     assert closed == list(built.clients)
+
+
+@pytest.mark.parametrize(("setting", "seconds"), [(None, 90), (10, 10), (120, 120)])
+def test_the_response_wait_reaches_only_the_voipms_client(
+    setting: int | None, seconds: int
+) -> None:
+    data = config_data(sending=True)
+    if setting is not None:
+        data["providers"]["voipms"]["response_timeout_seconds"] = setting
+    with build_providers(parse(data), all_secrets()) as built:
+        voipms, homeassistant, webhook = built.clients
+        assert voipms.timeouts.read == seconds
+        # Connecting and sending may use the usual deadline; the wait comes on top.
+        assert voipms.timeouts.deadline == seconds + Timeouts().deadline
+        assert voipms.timeouts.connect == Timeouts().connect
+        assert homeassistant.timeouts == webhook.timeouts == Timeouts()
+
+
+def test_injected_timeouts_win_over_the_voipms_setting() -> None:
+    injected = Timeouts(read=1.0, deadline=2.0)
+    built = build_providers(parse(config_data(sending=True)), all_secrets(), timeouts=injected)
+    with built:
+        assert [client.timeouts for client in built.clients] == [injected] * 3
+
+
+def test_the_vrm_client_keeps_the_usual_timeouts() -> None:
+    with SafeHttpClient() as client:
+        assert (client.timeouts.read, client.timeouts.deadline) == (10.0, 30.0)
+
+
+def test_the_voipms_wait_applies_to_its_requests(transport: StubTransport) -> None:
+    transport.json({"status": "success", "sms": 1})
+    data = config_data(sending=True, enabled=("voipms",))
+    data["providers"]["voipms"]["response_timeout_seconds"] = 45
+    with build_providers(parse(data), all_secrets()) as built:
+        built.providers["voipms"].send(MESSAGE, SMS)
+    (request,) = transport.requests
+    assert request.extensions["timeout"]["read"] == 45
+    assert request.extensions["timeout"]["connect"] == Timeouts().connect

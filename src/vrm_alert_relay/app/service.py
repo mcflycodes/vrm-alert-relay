@@ -274,6 +274,7 @@ class Service:
             },
         )
         log_loaded_rules(self.config)
+        self.runtime.delivery.stop_when(stop.is_set)
         scheduler_options: dict[str, Callable[[], float]] = {}
         if clock is not None:
             scheduler_options["clock"] = clock

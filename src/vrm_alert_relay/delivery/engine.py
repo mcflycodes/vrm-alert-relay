@@ -16,7 +16,9 @@ Life of a delivery, one per (event_id, recipient):
 * An ``AMBIGUOUS`` record, or an ``IN_FLIGHT`` one found at startup (a crash
   mid-send), is reconciled with the provider before any retry when the
   provider supports a lookup; otherwise, or when the lookup cannot tell, it is
-  retried. A rare duplicate after a crash is accepted.
+  retried. A rare duplicate after a crash is accepted. The lookup is given
+  the time of the delivery's first attempt, so it can recognise a message that
+  any of its attempts sent.
 * When the cap has no free slot, a real delivery becomes ``SUPPRESSED`` and is
   counted. One aggregate "N alerts held back" summary goes to the system
   recipients, at most one per ``summary_interval``: when no real alert is
@@ -33,6 +35,11 @@ cap it enforces in memory, reports itself unhealthy, logs an error every run,
 and sends a storage notice to the system recipients (at most one per
 :data:`NOTICE_INTERVAL`, and when nothing can be recorded, one per process
 start). Provider-side limits are the final backstop.
+
+**Stopping.** Once a stop is requested (:meth:`DeliveryEngine.stop_when`), no
+further provider call starts; what is still due stays stored and is processed
+after the restart. While storage is failing the stop is ignored here, because
+a delivery held only in memory would be lost.
 
 Windows and backoff use monotonic time. Wall-clock time is only stored; see
 :meth:`DeliveryEngine.__init__` for how it is interpreted after a restart.
@@ -82,7 +89,7 @@ from .protocol import (
 from .routing import Notification, Route, Routing, RuleTarget, SystemTarget, UnknownTargetError
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
 
     from vrm_alert_relay.config import ProviderName, RateLimitsConfig, Recipient, RelayConfig
     from vrm_alert_relay.state import AttemptKey, Snapshot, StateStore
@@ -240,6 +247,9 @@ class DeliveryEngine:
         self._records: dict[DeliveryKey, DeliveryRecord] = {}
         self._active: set[DeliveryKey] = set()
         self._due: dict[DeliveryKey, float] = {}
+        self._first_attempts: dict[DeliveryKey, datetime] = {}
+        """When each unfinished delivery was first attempted, as far as is known."""
+        self._stop_requested: Callable[[], bool] = lambda: False
         self._dirty_records: set[DeliveryKey] = set()
         self._journaled: dict[DeliveryKey, DeliveryRecord] = {}
         self._rule_states: dict[str, RuleState] = {}
@@ -271,6 +281,7 @@ class DeliveryEngine:
     def _restore(self, snapshot: Snapshot, wall: datetime, mono: float) -> None:
         self._rule_states.update(snapshot.rule_states)
         self._restore_slots(snapshot.attempts, wall, mono)
+        self._restore_first_attempts(snapshot.attempts)
         self._complete = snapshot.complete
         self._suppression_read = snapshot.suppression_read
         if not self._complete:
@@ -313,6 +324,15 @@ class DeliveryEngine:
             if mark.live and age < _seconds(DAY):
                 slots.append((mono - age, mark.key))
         self._live.restore(slots)
+
+    def _restore_first_attempts(self, marks: Iterable[AttemptMark]) -> None:
+        """Note when each delivery was first attempted, from its stored attempts.
+
+        If the first attempts are no longer stored, the earliest one that is
+        counts. That is later than the truth, which can only cause a retry.
+        """
+        for mark in sorted(marks, key=lambda mark: mark.attempt):
+            self._first_attempts.setdefault((mark.event_id, mark.recipient), mark.at)
 
     def _adopt(self, record: DeliveryRecord, wall: datetime, mono: float) -> bool:
         """Take a stored record into memory; True if it was interrupted mid-send."""
@@ -372,6 +392,7 @@ class DeliveryEngine:
         if snapshot is None:
             return
         self._restore_slots(snapshot.attempts, wall, mono)
+        self._restore_first_attempts(snapshot.attempts)
         for record in snapshot.deliveries:
             self._adopt(record, wall, mono)
         for rule_id, state in snapshot.rule_states.items():
@@ -614,6 +635,19 @@ class DeliveryEngine:
 
     # Delivery -------------------------------------------------------------
 
+    def stop_when(self, requested: Callable[[], bool]) -> None:
+        """Start no further provider call in :meth:`run_due` once ``requested`` is true."""
+        self._stop_requested = requested
+
+    def _stopping(self) -> bool:
+        """Whether to leave what is due for the next start.
+
+        Only while everything is stored: otherwise a delivery not sent now
+        could be lost, and alerting comes first. A storage notice that is
+        still owed is sent too, because a restart does not resume it.
+        """
+        return self._stop_requested() and not self._degraded() and self._store.healthy
+
     def run_due(self) -> RunReport:
         """Process due deliveries: real alerts first, then any summary, then any notice."""
         report = RunReport()
@@ -684,7 +718,7 @@ class DeliveryEngine:
     def _process(  # one decision ladder per delivery
         self, record: DeliveryRecord, report: RunReport
     ) -> None:
-        if self._opted_out(record):
+        if self._opted_out(record) or self._stopping():
             return
         route = self._routing.route(record.recipient)
         if route is None:
@@ -703,6 +737,8 @@ class DeliveryEngine:
         ):
             report.reconciled += 1
             return
+        if self._stopping():
+            return  # Requested during the lookup; still ambiguous, and due at once.
         if record.attempts >= self._retry.max_attempts and not record.recovered:
             # A delivery recovered from a corrupt row is owed one retry first.
             self._finish(record, DeliveryStatus.FAILED)
@@ -774,6 +810,7 @@ class DeliveryEngine:
             updated_at=wall,
         )
         mark = AttemptMark(record.event_id, record.recipient, in_flight.attempts, wall, live)
+        self._first_attempts.setdefault(record.key, wall)
         self._put(in_flight, mono)
         if live:
             self._new_attempts.append(mark)
@@ -904,6 +941,13 @@ class DeliveryEngine:
             recipient=recipient,
             provider_message_id=record.provider_message_id,
             attempted_at=record.last_attempt_at or record.created_at,
+            # The latest attempt is never earlier than the first, so it is safe.
+            first_attempted_at=self._first_attempts.get(record.key, record.last_attempt_at),
+            other_message_ids=frozenset(
+                other.provider_message_id
+                for other in self._records.values()
+                if other.provider_message_id is not None and other.key != record.key
+            ),
         )
         outcome: object
         try:
@@ -1110,6 +1154,8 @@ class DeliveryEngine:
         )
 
     def _prune_memory(self) -> None:
+        for key in self._first_attempts.keys() - self._active:
+            del self._first_attempts[key]
         excess = len(self._records) - self._limits.max_records
         if excess <= 0:
             return

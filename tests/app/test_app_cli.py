@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 import pytest
 from app_helpers import OWNER_PHONE, SECRETS, VOIPMS_HOST, freezer_rule
 
-from vrm_alert_relay.app import CONFIG_ENV, STATE_DIR_ENV, ExitCode, open_runtime
+from vrm_alert_relay.app import CONFIG_ENV, STATE_DIR_ENV, ExitCode
 from vrm_alert_relay.app.service import TEST_MESSAGE
 from vrm_alert_relay.cli import main
 
@@ -79,7 +79,7 @@ def test_run_reads_its_paths_from_the_environment(
 
 
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT])
-def test_a_stop_signal_finishes_the_cycle_and_closes_state(
+def test_a_stop_signal_finishes_the_cycle_and_keeps_its_alert_for_the_next_start(
     harness: Harness, capsys: pytest.CaptureFixture[str], signum: signal.Signals
 ) -> None:
     harness.write_config()
@@ -94,11 +94,13 @@ def test_a_stop_signal_finishes_the_cycle_and_closes_state(
     assert events(out)[-3:] == ["service.stopping", "service.stopped", "service.signal"]
     signal_record = records(out)[-1]
     assert signal_record["signal"] == signum.name
-    # The cycle that was running finished: its alert went out.
-    assert len(harness.voipms.sent()) == 1
+    # The cycle that was running finished, but started no send after the signal.
+    assert harness.voipms.sent() == []
     assert signal.getsignal(signum) is previous
-    # The state directory was released.
-    open_runtime(harness.config_path, harness.state_dir).close()
+    # The state directory was released, and the next start sends the alert.
+    harness.vrm.on_request = None
+    assert main(run_args(harness, "--once")) == ExitCode.OK
+    assert len(harness.voipms.sent()) == 1
 
 
 def test_run_with_an_unusable_configuration_exits_3(

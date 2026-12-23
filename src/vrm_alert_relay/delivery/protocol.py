@@ -84,6 +84,13 @@ class ReconcileQuery:
     recipient: Recipient
     provider_message_id: str | None
     attempted_at: datetime
+    """When the latest attempt started."""
+    first_attempted_at: datetime | None = None
+    """When the first attempt whose time is known started; never earlier than
+    the real first attempt. ``None`` when no attempt time is known: a message
+    then cannot be recognised by its time."""
+    other_message_ids: frozenset[str] = frozenset()
+    """Provider message IDs known to belong to other deliveries, so never to this one."""
 
 
 @runtime_checkable

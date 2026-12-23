@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from datetime import timedelta
+from dataclasses import replace
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -33,6 +34,7 @@ from vrm_alert_relay.delivery.protocol import (
 )
 from vrm_alert_relay.providers import VoipmsSmsProvider, sms_text
 from vrm_alert_relay.providers.voipms import (
+    CLOCK_SKEW,
     MAX_SMS_CHARS,
     NON_RETRYABLE_STATUSES,
     RECONCILE_LIMIT,
@@ -338,16 +340,15 @@ def test_reconcile_window_query_parameters(
     fields = multipart_fields(transport.requests[0])
     assert fields["method"] == "getSMS"
     assert (fields["did"], fields["contact"], fields["type"]) == ("2025550100", "2025550142", "0")
-    assert (fields["from"], fields["to"], fields["timezone"]) == ("2026-01-15", "2026-01-15", "0")
+    assert (fields["from"], fields["to"], fields["timezone"]) == ("2026-01-14", "2026-01-15", "0")
     assert fields["limit"] == str(RECONCILE_LIMIT)
     assert "sms" not in fields
 
 
-def test_same_text_without_an_id_is_never_delivered(
+def test_same_text_is_unknown_when_no_attempt_time_is_known(
     provider: VoipmsSmsProvider, transport: StubTransport
 ) -> None:
-    """An earlier, distinct SMS with the same DID, contact and text in the
-    window must not suppress the retry of this one."""
+    """Without a time bound, an earlier, distinct SMS cannot be told apart."""
     transport.json({"status": "success", "sms": [record(), record(id="778")]})
     assert provider.reconcile(query()) is ReconcileStatus.UNKNOWN
 
@@ -513,7 +514,7 @@ def test_reconcile_uses_utc_dates(provider: VoipmsSmsProvider, transport: StubTr
     late = ReconcileQuery(MESSAGE, SMS, None, NOW.replace(hour=23, minute=55))
     provider.reconcile(late)
     fields = multipart_fields(transport.requests[0])
-    assert (fields["from"], fields["to"]) == ("2026-01-15", "2026-01-16")
+    assert (fields["from"], fields["to"]) == ("2026-01-14", "2026-01-16")
     early = ReconcileQuery(MESSAGE, SMS, None, NOW.replace(hour=0, minute=5))
     provider.reconcile(early)
     fields = multipart_fields(transport.requests[1])
@@ -529,3 +530,193 @@ def test_reconcile_never_queries_another_number(
         ReconcileStatus.UNKNOWN
     )
     assert multipart_fields(transport.requests[0])["contact"] == "2025550143"
+
+
+def test_reconcile_window_covers_every_attempt(
+    provider: VoipmsSmsProvider, transport: StubTransport
+) -> None:
+    transport.json({"status": "no_sms"})
+    first = NOW.replace(hour=23, minute=59) - timedelta(days=2)
+    provider.reconcile(replace(query(), first_attempted_at=first))
+    fields = multipart_fields(transport.requests[0])
+    assert (fields["from"], fields["to"]) == ("2026-01-12", "2026-01-15")
+
+
+# Recognising a message by its text, without an ID ----------------------------
+
+
+def timed(text: str = MESSAGE.text, **overrides: Any) -> ReconcileQuery:
+    return replace(query(text=text), first_attempted_at=NOW, **overrides)
+
+
+def reasons(caplog: pytest.LogCaptureFixture) -> list[object]:
+    return [r.__dict__["reason"] for r in caplog.records if "outcome" in r.__dict__]
+
+
+@pytest.mark.parametrize(
+    "date",
+    [
+        "2026-01-15 12:00:05",
+        "2026-01-15 12:00:00",
+        (NOW - CLOCK_SKEW).strftime("%Y-%m-%d %H:%M:%S"),
+        "2026-01-15 13:30:00",
+        "2026-01-16 00:00:00",
+    ],
+)
+def test_own_text_since_the_first_attempt_is_delivered(
+    provider: VoipmsSmsProvider, transport: StubTransport, date: str
+) -> None:
+    transport.json({"status": "success", "sms": [record(message="other"), record(date=date)]})
+    assert provider.reconcile(timed()) is ReconcileStatus.DELIVERED
+
+
+def test_the_clock_skew_allowance_is_small() -> None:
+    assert timedelta(0) < CLOCK_SKEW <= timedelta(seconds=30)
+
+
+def test_a_match_on_an_earlier_attempt_counts(
+    provider: VoipmsSmsProvider, transport: StubTransport
+) -> None:
+    transport.json({"status": "success", "sms": [record()]})
+    later = timed(attempted_at=NOW + timedelta(minutes=10))
+    assert provider.reconcile(later) is ReconcileStatus.DELIVERED
+
+
+@pytest.mark.parametrize(
+    ("date", "reason"),
+    [
+        ("2026-01-15 11:59:29", "text_too_early"),
+        ("2026-01-14 23:59:59", "text_too_early"),
+        ("2026-01-15", "text_undated"),
+        ("2026-01-15T12:00:05", "text_undated"),
+        ("2026-01-15 12:00:05+00:00", "text_undated"),
+        ("2026-02-30 12:00:05", "text_undated"),
+        ("0000-00-00 00:00:00", "text_undated"),
+        ("", "text_undated"),
+        (None, "text_undated"),
+        (1768478405, "text_undated"),
+        (..., "text_undated"),
+    ],
+)
+def test_own_text_dated_earlier_or_not_at_all_is_unknown(
+    provider: VoipmsSmsProvider,
+    transport: StubTransport,
+    caplog: pytest.LogCaptureFixture,
+    date: object,
+    reason: str,
+) -> None:
+    caplog.set_level(logging.INFO)
+    transport.json({"status": "success", "sms": [record(date=date)]})
+    assert provider.reconcile(timed()) is ReconcileStatus.UNKNOWN
+    assert reasons(caplog) == [reason]
+
+
+@pytest.mark.parametrize(
+    ("first", "date", "outcome"),
+    [
+        ("2026-01-16T00:00:10+00:00", "2026-01-15 23:59:45", ReconcileStatus.DELIVERED),
+        ("2026-01-16T00:00:10+00:00", "2026-01-15 23:59:35", ReconcileStatus.UNKNOWN),
+        ("2026-01-15T23:59:58+00:00", "2026-01-16 00:00:03", ReconcileStatus.DELIVERED),
+        ("2026-01-15T16:59:58-07:00", "2026-01-16 00:00:03", ReconcileStatus.DELIVERED),
+        ("2026-01-15T17:00:58-07:00", "2026-01-15 17:00:59", ReconcileStatus.UNKNOWN),
+    ],
+)
+def test_dates_are_compared_in_utc_across_midnight(
+    provider: VoipmsSmsProvider,
+    transport: StubTransport,
+    first: str,
+    date: str,
+    outcome: ReconcileStatus,
+) -> None:
+    transport.json({"status": "success", "sms": [record(date=date)]})
+    at = datetime.fromisoformat(first)
+    asked = replace(query(), attempted_at=at, first_attempted_at=at)
+    assert provider.reconcile(asked) is outcome
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "junk",
+        None,
+        record(type="1"),
+        record(type=...),
+        record(did="2025550198"),
+        record(did=...),
+        record(contact="2025550199"),
+        record(contact=...),
+        record(message=...),
+        record(message=None),
+        record(message=["critical"]),
+        record(message=MESSAGE.text + "."),
+        record(message=MESSAGE.text.upper()),
+        record(message=MESSAGE.text.replace("\N{DEGREE SIGN}", "")),
+        record(message=MESSAGE.text.replace(" ", "  ", 1)),
+        record(message=MESSAGE.text.replace("\N{DEGREE SIGN}C", "\N{DEGREE CELSIUS}")),
+    ],
+)
+def test_other_records_never_count_as_this_message(
+    provider: VoipmsSmsProvider,
+    transport: StubTransport,
+    caplog: pytest.LogCaptureFixture,
+    bad: object,
+) -> None:
+    caplog.set_level(logging.INFO)
+    transport.json({"status": "success", "sms": [bad]})
+    assert provider.reconcile(timed()) is ReconcileStatus.UNKNOWN
+    assert reasons(caplog) == ["text_not_found"]
+
+
+@pytest.mark.parametrize(
+    ("submitted", "returned"),
+    [
+        ("Freezer -3\N{DEGREE SIGN}C", "Freezer -3&deg;C"),
+        ("Freezer -3\N{DEGREE SIGN}C", "Freezer -3&#176;C"),
+        ("Fridge & freezer", "Fridge &amp; freezer"),
+        ("Fridge &amp; freezer", "Fridge &amp; freezer"),
+        ("Cong\N{LATIN SMALL LETTER E WITH ACUTE}lateur", "Conge\N{COMBINING ACUTE ACCENT}lateur"),
+        ("Conge\N{COMBINING ACUTE ACCENT}lateur", "Cong\N{LATIN SMALL LETTER E WITH ACUTE}lateur"),
+    ],
+)
+def test_the_same_characters_in_another_encoding_match(
+    provider: VoipmsSmsProvider, transport: StubTransport, submitted: str, returned: str
+) -> None:
+    transport.json({"status": "success", "sms": [record(message=returned)]})
+    assert provider.reconcile(timed(submitted)) is ReconcileStatus.DELIVERED
+
+
+def test_a_trimmed_message_matches_as_it_was_submitted(
+    provider: VoipmsSmsProvider, transport: StubTransport
+) -> None:
+    long = "Freezer " * 40
+    transport.json({"status": "success", "sms": [record(message=sms_text(long))]})
+    assert provider.reconcile(timed(long)) is ReconcileStatus.DELIVERED
+    transport.json({"status": "success", "sms": [record(message=long)]})
+    assert provider.reconcile(timed(long)) is ReconcileStatus.UNKNOWN
+
+
+def test_a_message_known_to_be_another_delivery_never_counts(
+    provider: VoipmsSmsProvider, transport: StubTransport
+) -> None:
+    """Two rules can send the same text within the clock allowance."""
+    others = frozenset({"777"})
+    transport.json({"status": "success", "sms": [record()]})
+    assert provider.reconcile(timed(other_message_ids=others)) is ReconcileStatus.UNKNOWN
+    transport.json({"status": "success", "sms": [record(), record(id="778")]})
+    assert provider.reconcile(timed(other_message_ids=others)) is ReconcileStatus.DELIVERED
+
+
+def test_text_lookup_examines_a_bounded_number_of_records(
+    provider: VoipmsSmsProvider, transport: StubTransport
+) -> None:
+    filler = [record(message="other")] * RECONCILE_LIMIT
+    transport.json({"status": "success", "sms": [*filler, record()]})
+    assert provider.reconcile(timed()) is ReconcileStatus.UNKNOWN
+
+
+def test_text_never_replaces_a_known_id(
+    provider: VoipmsSmsProvider, transport: StubTransport
+) -> None:
+    transport.json({"status": "success", "sms": [record(id="778")]})
+    asked = replace(query("777"), first_attempted_at=NOW)
+    assert provider.reconcile(asked) is ReconcileStatus.UNKNOWN

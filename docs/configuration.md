@@ -1,6 +1,6 @@
 # Configuration reference
 
-**Updated:** 2026-12-06
+**Updated:** 2026-12-23
 
 VRM Alert Relay is an unofficial, independent project. It is not affiliated with, sponsored by, or endorsed by Victron Energy.
 
@@ -121,6 +121,9 @@ Every provider section is optional. The external providers (`voipms`, `homeassis
 | `username_file` | secret file path | none | Required when enabled. The VoIP.ms account login (email address). |
 | `password_file` | secret file path | none | Required when enabled. The VoIP.ms **API** password, not the account password. |
 | `did` | phone number (string) | none | Required when enabled. The SMS-enabled DID messages are sent from; same format as a recipient's `phone`. |
+| `response_timeout_seconds` | whole number | `90` | 10 to 120. How long to wait for VoIP.ms to answer each call, a send or a lookup. |
+
+`response_timeout_seconds` does not delay a normal alert: the message is handed over at once and only the confirmation is waited for. Too low a value risks duplicate texts, because VoIP.ms can accept a message and answer late. VRM is not polled while a call is waiting. See [voipms.md](voipms.md#how-long-to-wait-for-an-answer). It applies to VoIP.ms only, and is not part of the `config_fingerprint`.
 
 VoIP.ms has no `ca_file` or `allow_insecure_http`. Setup: [voipms.md](voipms.md).
 

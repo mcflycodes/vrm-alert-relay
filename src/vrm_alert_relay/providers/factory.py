@@ -7,7 +7,8 @@ including all of them while sending is disabled, is delivered to the dry-run
 whose :class:`~vrm_alert_relay.config.DeliveryMode` is ``DRY_RUN``.
 
 Each live HTTP provider gets its own :class:`SafeHttpClient`. VoIP.ms always
-uses strict HTTPS with the bundled trust store. Home Assistant and the webhook
+uses strict HTTPS with the bundled trust store, and waits for an answer as long
+as its ``response_timeout_seconds`` says. Home Assistant and the webhook
 use the provider's ``ca_file`` and ``allow_insecure_http`` settings.
 """
 
@@ -20,7 +21,7 @@ from typing import TYPE_CHECKING, Self
 from vrm_alert_relay.net import SafeHttpClient
 from vrm_alert_relay.providers.homeassistant import HomeAssistantNotifyProvider
 from vrm_alert_relay.providers.log import DryRunLogProvider
-from vrm_alert_relay.providers.voipms import VoipmsSmsProvider
+from vrm_alert_relay.providers.voipms import VoipmsSmsProvider, voipms_timeouts
 from vrm_alert_relay.providers.webhook import WebhookPostProvider
 
 if TYPE_CHECKING:
@@ -84,7 +85,11 @@ def _build(  # noqa: PLR0913, PLR0917  # internal helper of build_providers
             raise ProviderSetupError("providers.voipms.did: is required for a live provider")  # noqa: TRY003  # fixed operator-facing text
         username = _require(secrets.voipms_username, "providers.voipms.username_file")
         password = _require(secrets.voipms_password, "providers.voipms.password_file")
-        client = SafeHttpClient(timeouts=timeouts)
+        client = SafeHttpClient(
+            timeouts=voipms_timeouts(voipms.response_timeout_seconds)
+            if timeouts is None
+            else timeouts
+        )
         clients.append(client)
         return VoipmsSmsProvider(
             client,
@@ -138,6 +143,7 @@ def build_providers(
     :class:`ProviderSetupError` when one is missing anyway, and
     :class:`~vrm_alert_relay.net.InvalidCaFileError` when a ``ca_file``
     cannot be loaded; clients built before the failure are closed.
+    ``timeouts`` overrides every provider's own timeouts.
     """
     clients: list[SafeHttpClient] = []
     built: dict[ProviderName, Provider] = {}

@@ -362,3 +362,13 @@ def test_a_hold_without_a_known_send_time_is_logged_without_an_expiry(
     assert cycle.held == 1
     (record,) = records(caplog, "relay.escalation_held")
     assert record.__dict__["cooldown_expires_at"] is None
+
+
+def test_the_voipms_response_wait_is_not_part_of_the_fingerprint(harness: Harness) -> None:
+    """It decides how long a call may wait, not when or to whom the relay alerts."""
+    path = harness.write_config()
+    before = fingerprint_of(path)
+    config = json.loads(path.read_text())
+    config["providers"]["voipms"]["response_timeout_seconds"] = 120
+    path.write_text(json.dumps(config))
+    assert fingerprint_of(path) == before
