@@ -16,7 +16,8 @@ Life of a delivery, one per (event_id, recipient):
 * An ``AMBIGUOUS`` record, or an ``IN_FLIGHT`` one found at startup (a crash
   mid-send), is reconciled with the provider before any retry when the
   provider supports a lookup; otherwise, or when the lookup cannot tell, it is
-  retried. A rare duplicate after a crash is accepted.
+  retried. A rare duplicate after a crash is accepted. If the interrupted
+  attempt was the last one allowed, one more is granted, once per delivery.
 * When the cap has no free slot, a real delivery becomes ``SUPPRESSED`` and is
   counted. One aggregate "N alerts held back" summary goes to the system
   recipients, at most one per ``summary_interval``: when no real alert is
@@ -328,8 +329,19 @@ class DeliveryEngine:
             return False
         if record.status is DeliveryStatus.IN_FLIGHT:
             # The process stopped between recording the attempt and its
-            # outcome: the message may or may not have been sent.
-            self._put(replace(record, status=DeliveryStatus.AMBIGUOUS, next_attempt_at=wall), mono)
+            # outcome: the message may or may not have been sent. If that was
+            # the last allowed attempt, it is owed one more, or the alert could
+            # be lost. Only at the ceiling, never above it, so a crash during
+            # the extra attempt grants no other.
+            self._put(
+                replace(
+                    record,
+                    status=DeliveryStatus.AMBIGUOUS,
+                    next_attempt_at=wall,
+                    recovered=record.attempts == self._retry.max_attempts,
+                ),
+                mono,
+            )
             return True
         self._records[record.key] = record
         if not record.status.terminal:
@@ -704,7 +716,8 @@ class DeliveryEngine:
             report.reconciled += 1
             return
         if record.attempts >= self._retry.max_attempts and not record.recovered:
-            # A delivery recovered from a corrupt row is owed one retry first.
+            # A delivery recovered from a corrupt row, or interrupted during its
+            # last allowed attempt, is owed one retry first.
             self._finish(record, DeliveryStatus.FAILED)
             report.failed += 1
             logger.error(

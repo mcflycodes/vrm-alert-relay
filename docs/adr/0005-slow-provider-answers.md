@@ -13,9 +13,13 @@ ADR 0002 still holds: every failure favours alerting, so a rare duplicate is bet
 ## Decision
 
 - **Wait longer for VoIP.ms.** `providers.voipms.response_timeout_seconds` sets the read timeout of the VoIP.ms client, for sends and lookups: 90 seconds by default, 10 to 120 allowed. An answer within that time carries the message id and settles the outcome.
-- **The deadline leaves room to connect.** The deadline for the whole request is the setting plus 60 seconds: 150 by default, 180 at most. Name resolution, several connect attempts, the TLS handshake and sending each keep their own short timeout, but together they can exceed the usual 30 seconds.
+- **The deadline leaves room to connect.** The deadline for the whole request is the setting plus 60 seconds: 150 by default, 180 at most. Name resolution, several connect attempts, the TLS handshake and sending each keep their own short timeout, but together they can exceed the usual 30 seconds. The full response wait is available when connecting and sending take no more than 60 seconds; beyond that, the deadline cuts it short.
 - **VoIP.ms only.** VRM, Home Assistant and webhook timeouts are unchanged.
 - **The lookup is unchanged.** Only an exact message id counts as delivered. Without one, only a definitive empty result counts as not delivered, and anything else is unknown and retried within the limits of ADR 0002.
+- **An attempt interrupted at the retry limit gets one more.** This refines the retry limit in decision 1 of ADR 0002. A delivery found in flight at startup, or when stored state becomes readable again, was interrupted during its attempt, which may not have reached the provider. If that was the last attempt allowed (the first one, with `retries: 0`), the lookup could not tell, and the delivery was given up without a retry, so the alarm could be lost. It is now looked up and, unless confirmed, sent once more.
+  - A delivery exceeds the limit by at most one attempt, however often the process is killed: the extra attempt is granted only when the count equals the limit, and it raises the count above it. As with every attempt, this relies on storage being able to record it.
+  - The extra attempt counts against the global cap like any other.
+  - A delivery interrupted with attempts left is retried as before.
 - **The Compose example allows 210 seconds to stop:** the longest single call, plus writing state.
 - **The configuration fingerprint leaves the setting out,** because it covers what decides when and to whom the relay alerts.
 
@@ -35,4 +39,4 @@ ADR 0002 still holds: every failure favours alerting, so a rare duplicate is bet
 - An accepted message whose answer arrives within the setting is no longer sent again.
 - **A duplicate remains possible** when VoIP.ms takes longer than the setting.
 - **Everything waits for a slow call.** Calls are made one at a time inside the poll cycle, so polling, reminders, other messages and health updates wait. Each due message can hold a cycle for up to the call limit (150 seconds by default, 180 at most), or twice that when a retry is looked up first. The backoff, the retry limit and the global cap bound the total.
-- **Several slow sends can outlast the stop period.** The process is then killed. Messages not yet sent are sent after the restart. The one in progress is looked up, and sent again if it cannot be confirmed, so it may arrive twice.
+- **Several slow sends can outlast the stop period.** The process is then killed. Messages not yet sent are sent after the restart, subject to the global cap and the retry limit. The one in progress is looked up, and sent again if it cannot be confirmed, so it may arrive twice. Both of its attempts use a slot in the cap, so with a very small cap a message queued behind it can be held back and counted, as ADR 0002 describes.

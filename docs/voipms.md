@@ -64,13 +64,13 @@ Set `sending.enabled: true`, run `check-config`, restart, and send one test mess
 
 ## How long to wait for an answer
 
-VoIP.ms often takes several seconds, sometimes more than ten, to answer a call it has already accepted. `providers.voipms.response_timeout_seconds` sets how long the relay waits for the answer to each call, both sends and lookups: a whole number from 10 to 120, 90 by default. Connecting and sending the request may take up to 60 seconds on top, so one call takes at most 150 seconds by default and 180 at the highest setting.
+VoIP.ms often takes several seconds, sometimes more than ten, to answer a call it has already accepted. `providers.voipms.response_timeout_seconds` sets how long the relay waits for the answer to each call, both sends and lookups: a whole number from 10 to 120, 90 by default. Connecting and sending the request may take up to 60 seconds on top, so one call takes at most 150 seconds by default and 180 at the highest setting. The full wait is available when connecting and sending take no more than those 60 seconds; if they take longer, the wait is cut short by the difference.
 
 - **It does not delay a normal alert.** The message is handed to VoIP.ms at once; the relay only waits for the confirmation, and moves on as soon as it arrives.
 - **Too low a value risks duplicate texts.** If VoIP.ms accepts a message but answers later than the setting, the relay never learns the message id, cannot confirm the message, and sends it again within the retry limit. The default makes this rare; it does not rule it out.
 - **Everything else waits while a call is waiting.** The relay does one thing at a time: polling VRM, reminders, other messages and the health document all wait. While VoIP.ms does not answer, each due message can hold the cycle for up to the call limit above, or twice that for a retry that is looked up first. Several due messages add up. Lower the setting if you would rather poll more regularly than avoid duplicates.
 
-The `stop_grace_period` in the Compose example covers one call at the highest setting, so it need not change with this one. If several slow messages are due when the container is stopped, it may be killed before they are all sent; they are stored, and are sent after the restart.
+The `stop_grace_period` in the Compose example covers one call at the highest setting, so it need not change with this one. If several slow messages are due when the container is stopped, it may be killed before they are all sent; they are stored, and are sent after the restart, subject to the global cap and the retry limit. A message held back by the cap is counted in the next summary instead.
 
 ## Message length and cost
 

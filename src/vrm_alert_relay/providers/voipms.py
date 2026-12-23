@@ -64,7 +64,8 @@ MAX_SMS_CHARS: Final = 160
 MAX_RESPONSE_BYTES: Final = 256 * 1024
 PRE_RESPONSE_SECONDS: Final = 60.0
 """Room in the request deadline for name resolution, several connect attempts,
-the TLS handshake and sending, each with its own shorter timeout."""
+the TLS handshake and sending, each with its own shorter timeout. The full
+response wait is available when these take no longer than this together."""
 RECONCILE_LIMIT: Final = 100
 """The most ``getSMS`` records requested, and examined, per lookup."""
 RECONCILE_BEFORE: Final = timedelta(minutes=10)
@@ -105,8 +106,9 @@ _log = logging.getLogger(__name__)
 def voipms_timeouts(response_seconds: int) -> Timeouts:
     """Timeouts that wait up to ``response_seconds`` for VoIP.ms to answer a call.
 
-    The deadline for the whole request adds :data:`PRE_RESPONSE_SECONDS`, so a
-    slow connection does not cut that wait short.
+    The deadline for the whole request adds :data:`PRE_RESPONSE_SECONDS`. The
+    full wait is available when connecting and sending take no more than that;
+    beyond it, the deadline shortens the wait.
     """
     return Timeouts(read=response_seconds, deadline=PRE_RESPONSE_SECONDS + response_seconds)
 

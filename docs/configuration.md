@@ -87,7 +87,7 @@ Each installation:
 |---|---|---|---|
 | `global_per_hour` | integer | `20` | 1 to 200, and not more than `global_per_day`. |
 | `global_per_day` | integer | `60` | 1 to 1000. |
-| `retries` | integer | `3` | 0 to 10. Retries after the first attempt of one message to one recipient. |
+| `retries` | integer | `3` | 0 to 10. Retries after the first attempt of one message to one recipient. If the relay is killed during the last allowed attempt, that message gets one more. |
 
 The global cap counts real provider calls only, over sliding one-hour and one-day windows, across every rule, recipient and provider. Retries, the rate-limit summary and storage notices count against it. Dry-run messages never use it. When it is full, messages are held back and counted, and one summary goes to the system recipients later. ADR 0002, decisions 7 and 13, gives the exact rules; per-rule cooldowns and reminder limits are rule settings below.
 
