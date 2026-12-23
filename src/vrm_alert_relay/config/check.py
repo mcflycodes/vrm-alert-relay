@@ -71,7 +71,7 @@ def check_config(path: str | os.PathLike[str], *, structure_only: bool = False) 
     With ``structure_only`` no secret file is read, and the report is never
     ``ready``.
     """
-    notes = (STRUCTURE_ONLY_NOTE,) if structure_only else ()
+    notes: tuple[str, ...] = (STRUCTURE_ONLY_NOTE,) if structure_only else ()
     try:
         config = load_config(path)
     except ConfigError as exc:
