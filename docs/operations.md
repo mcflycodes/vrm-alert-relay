@@ -121,7 +121,7 @@ Enable it with `health.enabled: true`. It listens on `health.bind` (default `127
 {
   "schema": 1,
   "status": "ok",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "dry_run": true,
   "config_fingerprint": "3f9a1c0b7d2e4a58",
   "started_at": "2026-01-15T12:00:00+00:00",
