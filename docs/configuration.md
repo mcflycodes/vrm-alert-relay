@@ -1,6 +1,6 @@
 # Configuration reference
 
-**Updated:** 2026-12-06
+**Updated:** 2026-12-23
 
 VRM Alert Relay is an unofficial, independent project. It is not affiliated with, sponsored by, or endorsed by Victron Energy.
 
@@ -87,7 +87,7 @@ Each installation:
 |---|---|---|---|
 | `global_per_hour` | integer | `20` | 1 to 200, and not more than `global_per_day`. |
 | `global_per_day` | integer | `60` | 1 to 1000. |
-| `retries` | integer | `3` | 0 to 10. Retries after the first attempt of one message to one recipient. |
+| `retries` | integer | `3` | 0 to 10. Retries after the first attempt of one message to one recipient. If the relay is killed during the last allowed attempt, that message gets one more, unless a lookup confirms it was sent or the global cap is full. |
 
 The global cap counts real provider calls only, over sliding one-hour and one-day windows, across every rule, recipient and provider. Retries, the rate-limit summary and storage notices count against it. Dry-run messages never use it. When it is full, messages are held back and counted, and one summary goes to the system recipients later. ADR 0002, decisions 7 and 13, gives the exact rules; per-rule cooldowns and reminder limits are rule settings below.
 
@@ -121,6 +121,9 @@ Every provider section is optional. The external providers (`voipms`, `homeassis
 | `username_file` | secret file path | none | Required when enabled. The VoIP.ms account login (email address). |
 | `password_file` | secret file path | none | Required when enabled. The VoIP.ms **API** password, not the account password. |
 | `did` | phone number (string) | none | Required when enabled. The SMS-enabled DID messages are sent from; same format as a recipient's `phone`. |
+| `response_timeout_seconds` | whole number | `90` | 10 to 120. How long to wait for VoIP.ms to answer each call, a send or a lookup. |
+
+`response_timeout_seconds` does not delay a normal alert: the message is handed over at once and only the confirmation is waited for. Too low a value risks duplicate texts, because VoIP.ms can accept a message and answer late. VRM is not polled while a call is waiting. See [voipms.md](voipms.md#how-long-to-wait-for-an-answer). It applies to VoIP.ms only, and is not part of the `config_fingerprint`.
 
 VoIP.ms has no `ca_file` or `allow_insecure_http`. Setup: [voipms.md](voipms.md).
 
