@@ -5,9 +5,9 @@
 # step, so the virtual environment matches the runtime's /usr/bin/python3.13. Wolfi packages
 # are not version-pinned, so rebuilds are not byte-identical; the SBOM records exact versions.
 
-FROM ghcr.io/astral-sh/uv:0.13.0@sha256:cdc6093146eb3ff6a40107b38f008b789e050e77ad87865e381d9917da55a168 AS uv
+FROM ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 AS uv
 
-FROM cgr.dev/chainguard/wolfi-base:latest@sha256:256c88bb066424045021090932d50be93c8e3f2ce3586707702a401b146f3e43 AS build
+FROM cgr.dev/chainguard/wolfi-base:latest@sha256:08fde33c72c0d405d41a7176291e445d12572ce9adc8fe494aa0be6e92f826a5 AS build
 COPY --from=uv /uv /usr/local/bin/uv
 # The runtime root filesystem gets no shell and no package manager: apk installs into /rootfs
 # without itself, and its keys and repository list are removed afterwards. Package scripts are
