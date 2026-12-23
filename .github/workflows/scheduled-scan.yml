@@ -1,9 +1,10 @@
 name: Scheduled image scan
 
-# Weekly: re-scans main so newly published CVEs surface without a code change, and
-# refreshes the base image's digest pin. Hosted runners have no layer cache, so the build
-# installs the newest Wolfi packages and the scan covers what an uncached rebuild today
-# would ship.
+# Weekly: re-scans main so newly published CVEs surface without a code change, scans the
+# published image that operators run, and refreshes the base image's digest pin. Hosted
+# runners have no layer cache, so the build of main installs the newest Wolfi packages and
+# its scan covers what an uncached rebuild today would ship. The published image keeps the
+# packages it was built with, so it needs its own scan (ADR 0006).
 on:
   schedule:
     - cron: "17 6 * * 1"
@@ -37,6 +38,97 @@ jobs:
       - uses: ./.github/actions/scan-image
         with:
           image: ${{ env.IMAGE }}
+
+  # Scans the image behind "latest" on every platform it is published for. scan-image does
+  # not fit: it fails on findings, takes no platform, and goes on when its report fails.
+  # This job only collects the reports, with the same Trivy and severities, and has no
+  # write access; report-published judges them.
+  scan-published:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      release: ${{ steps.image.outputs.release }}
+      image: ${{ steps.image.outputs.image }}
+      digest: ${{ steps.image.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-scanners
+      - uses: ./.github/actions/install-oras
+      # The registry is read anonymously, as operators do. "latest" is resolved once;
+      # everything after uses the digest.
+      - name: Resolve the latest stable release
+        id: image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)"
+          if [[ ! "$release" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::the latest GitHub release is not a stable version"
+            exit 1
+          fi
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          digest="$("$RUNNER_TEMP/oras" resolve "${image}:latest")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest for ${image}:latest"; exit 1; }
+          released="$("$RUNNER_TEMP/oras" resolve "${image}:${release#v}")"
+          if [[ "$released" != "$digest" ]]; then
+            echo "::error::${image}:latest is not the latest release, ${release}; see RELEASING.md"
+            exit 1
+          fi
+          echo "${release}: ${image}@${digest}"
+          {
+            echo "release=${release}"
+            echo "image=${image}"
+            echo "digest=${digest}"
+          } >> "$GITHUB_OUTPUT"
+      - name: Scan each platform
+        env:
+          REFERENCE: ${{ steps.image.outputs.image }}@${{ steps.image.outputs.digest }}
+        run: |
+          mkdir "$RUNNER_TEMP/reports"
+          for arch in amd64 arm64; do
+            "$RUNNER_TEMP/trivy" image --no-progress --image-src remote --platform "linux/${arch}" \
+              --scanners vuln --severity HIGH,CRITICAL --list-all-pkgs \
+              --format json --output "$RUNNER_TEMP/reports/linux-${arch}.json" "$REFERENCE"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: published-image-reports
+          path: ${{ runner.temp }}/reports/linux-*.json
+          if-no-files-found: error
+
+  # Opens, updates or closes the issue that tells the maintainer. Skipped when the scan
+  # failed, so a scan that did not work never closes it. Findings leave the run green with
+  # a warning: red means the scan or the issue update did not work (ADR 0006).
+  report-published:
+    needs: scan-published
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write # open, update and close the issue
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: published-image-reports
+          path: ${{ runner.temp }}/reports
+      - name: Update the issue
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE: ${{ needs.scan-published.outputs.release }}
+          IMAGE: ${{ needs.scan-published.outputs.image }}
+          DIGEST: ${{ needs.scan-published.outputs.digest }}
+        run: |
+          python3 .github/scripts/published_image_scan.py --reports "$RUNNER_TEMP/reports" \
+            --image "$IMAGE" --digest "$DIGEST" --release "$RELEASE"
 
   # Dependabot cannot follow Chainguard's mutable tags, so this opens (or updates) a pull
   # request when a pinned tag in the Dockerfile points at a new digest. CI runs for pull

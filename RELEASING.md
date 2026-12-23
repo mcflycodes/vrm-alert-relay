@@ -1,6 +1,6 @@
 # Releasing
 
-**Updated:** 2026-10-12
+**Updated:** 2026-12-23
 
 Releases are made by pushing a version tag. [`.github/workflows/release.yml`](.github/workflows/release.yml) does the rest; nothing is published by hand.
 
@@ -46,6 +46,26 @@ Jobs run in this order, each only if the previous ones succeeded:
 7. **latest:** only for a stable release marked latest in step 6: points `latest` at the digest.
 
 Releases run one at a time across the repository, so two cannot race on `latest`. The workflow uses only its `GITHUB_TOKEN`, and each job has only the permissions it needs.
+
+## When the published image has vulnerabilities
+
+A released image keeps the packages it was built with, so vulnerabilities found later stay in it until the next release. Every Monday, [`.github/workflows/scheduled-scan.yml`](.github/workflows/scheduled-scan.yml) scans the image behind `latest` on both platforms. If it finds HIGH or CRITICAL vulnerabilities that already have a fix, it opens an issue titled "The published image has HIGH or CRITICAL vulnerabilities with fixes available", assigned to the repository owner. The issue names the release and digest and lists the findings.
+
+To respond:
+
+1. Release a new patch version with the [steps](#steps) above. No code change is needed for system packages: the release build installs the current ones. If the issue lists a Python package, raise it first with `uv lock --upgrade-package NAME`.
+2. [Upgrade](docs/deploy-docker.md#upgrades) every deployment. The scan sees only the published image, not what is running.
+3. Leave the issue to the workflow. The next scan closes it if the new release is clean. To check sooner, run "Scheduled image scan" from the Actions tab, on `main`.
+
+There is one issue at a time. A weekly scan with the same findings adds nothing to it; different findings, or a new release that still has some, add a comment. If you close it while the findings remain, the next scan opens a new one. Vulnerabilities without a fix are listed for information and never open an issue.
+
+Findings do not fail the run. A failed `scan-published` or `report-published` job means that the check itself did not work, so the state of the image is unknown and the issue was left as it was. Open the run to see why:
+
+- **The registry, the Trivy database or GitHub did not answer:** re-run all jobs.
+- **`latest` is not the latest release:** a release is still running, or its last job failed. See [If a release fails](#if-a-release-fails).
+- **No packages were detected, or a report is malformed:** Trivy or the base image changed. Fix the scan; do not treat the image as clean.
+
+GitHub [disables scheduled workflows](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows) in a public repository after 60 days without repository activity, and then nothing is scanned. In a quiet period, check in the Actions tab that "Scheduled image scan" still runs, and enable it again there if it does not.
 
 ## If a release fails
 
