@@ -50,7 +50,7 @@
       "security_opt": [
         "no-new-privileges:true"
       ],
-      "stop_grace_period": "3m0s",
+      "stop_grace_period": "3m30s",
       "stop_signal": "SIGTERM",
       "user": "65532:65532",
       "volumes": [

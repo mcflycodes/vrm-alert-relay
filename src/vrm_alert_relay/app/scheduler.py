@@ -8,9 +8,8 @@ off, a cycle skips its request but still evaluates staleness, monitoring and
 pending deliveries. A cycle that raises is logged and the loop carries on.
 
 The stop signal is checked between cycles and wakes the wait at once, so a
-shutdown finishes the cycle in progress and then returns. The HTTP call in
-progress is bounded by its timeouts, and the delivery engine starts no further
-provider call once a stop is requested.
+shutdown finishes the cycle in progress (its HTTP calls are bounded by
+timeouts) and then returns.
 """
 
 from __future__ import annotations

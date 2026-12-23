@@ -86,14 +86,8 @@ Sends SMS through the VoIP.ms REST API (`https://voip.ms/api/v1/rest.php` by def
 - Each call is an HTTPS `POST` with a `multipart/form-data` body carrying the API username, API password, method and arguments. Credentials never appear in a URL.
 - A message counts as sent only when the JSON `status` is exactly `success`. VoIP.ms reports errors as HTTP 200 with another status: refusals such as `invalid_credentials`, `invalid_dst` or `sms_toolong` fail without retry; `limit_reached`, `api_limit_exceeded`, `method_maintenance` and `sms_failed` are retried. An unrecognized status, an unreadable response, or a failure after the request was sent is treated as ambiguous.
 - Messages are trimmed to 160 characters, ending in `...`.
-- The relay waits up to `response_timeout_seconds` (90 by default) for each answer, because VoIP.ms can accept a message and take many seconds to say so. See [voipms.md](voipms.md#how-long-to-wait-for-an-answer).
-- An ambiguous attempt is looked up with `getSMS` before any retry. If the message id is known, it counts as sent only when VoIP.ms returns a sent message from the DID to the recipient with exactly that id.
-- After a timeout there is no id, because it was in the answer that never came. The message then counts as sent when VoIP.ms returns one that matches in every respect:
-  - it is a sent message from the DID to the recipient;
-  - its text is exactly what the relay submitted, after trimming (HTML entities such as `&deg;` and equivalent Unicode forms of the same characters are decoded first; nothing else is ignored);
-  - it is dated at or after the first attempt of this delivery, less 30 seconds for clock differences, so an earlier message with the same text never counts;
-  - it is not already known to belong to another delivery.
-- An empty result (`no_sms`) counts as not sent. Anything else, including a record without a readable date, is unknown. In both cases the message is retried within the retry limit. ADR 0005 gives the reasons.
+- The relay waits up to `response_timeout_seconds` (90 by default) for each answer, because VoIP.ms can accept a message and take many seconds to say so. If the answer takes longer than that, a duplicate is still possible: the message id is lost with the answer, so the lookup below cannot recognise the message. See [voipms.md](voipms.md#how-long-to-wait-for-an-answer).
+- An ambiguous attempt is looked up with `getSMS` before any retry. It counts as sent only when VoIP.ms returns a sent message from the DID to the recipient with exactly the attempt's message id. Without an id, an empty result for the days around the attempt counts as not sent; a message with the same text is not proof, because it may be an earlier one, so the attempt is retried within the retry limit.
 - VoIP.ms sends SMS only to US and Canadian numbers; the configuration accepts only those.
 - VoIP.ms is always reached over HTTPS with the bundled trust store. It has no `ca_file` or `allow_insecure_http` setting.
 

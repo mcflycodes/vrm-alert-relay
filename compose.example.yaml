@@ -52,13 +52,15 @@ services:
     # No tmpfs: the relay writes only to its state volume, which also holds
     # SQLite's temporary files.
 
-    # Shutdown: SIGTERM lets the HTTP call in progress finish, starts no further
-    # message, then writes state and closes the store. One VoIP.ms call can take
-    # 150 seconds at the highest providers.voipms.response_timeout_seconds (120,
-    # plus up to 30 to connect and send); the rest is for writing state. This
-    # covers every allowed value, so it need not change with that setting.
+    # Shutdown: SIGTERM lets the current poll cycle finish (its HTTP calls are
+    # bounded by timeouts), then state is written and the store closed. The
+    # longest single call is 180 seconds: VoIP.ms at the highest
+    # response_timeout_seconds (120), plus up to 60 to connect and send. The
+    # rest is for writing state. Several slow calls in one cycle can take longer
+    # than this; the container is then killed, and the messages, which are
+    # already stored, are sent after the restart.
     stop_signal: SIGTERM
-    stop_grace_period: 180s
+    stop_grace_period: 210s
 
     # One small Python process: generous for up to 50 installations.
     mem_limit: 256m

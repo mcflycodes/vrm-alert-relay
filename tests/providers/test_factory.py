@@ -260,8 +260,8 @@ def test_the_response_wait_reaches_only_the_voipms_client(
     with build_providers(parse(data), all_secrets()) as built:
         voipms, homeassistant, webhook = built.clients
         assert voipms.timeouts.read == seconds
-        # Connecting and sending may use the usual deadline; the wait comes on top.
-        assert voipms.timeouts.deadline == seconds + Timeouts().deadline
+        # Connecting and sending have their own 60 seconds; the wait comes on top.
+        assert voipms.timeouts.deadline == seconds + 60
         assert voipms.timeouts.connect == Timeouts().connect
         assert homeassistant.timeouts == webhook.timeouts == Timeouts()
 

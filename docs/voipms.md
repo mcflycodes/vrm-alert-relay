@@ -64,13 +64,13 @@ Set `sending.enabled: true`, run `check-config`, restart, and send one test mess
 
 ## How long to wait for an answer
 
-VoIP.ms often takes several seconds, sometimes more than ten, to answer a call it has already accepted. `providers.voipms.response_timeout_seconds` sets how long the relay waits for the answer to each call, both sends and lookups: a whole number from 10 to 120, 90 by default. Connecting and sending the request have their own short limits on top, 30 seconds in total.
+VoIP.ms often takes several seconds, sometimes more than ten, to answer a call it has already accepted. `providers.voipms.response_timeout_seconds` sets how long the relay waits for the answer to each call, both sends and lookups: a whole number from 10 to 120, 90 by default. Connecting and sending the request may take up to 60 seconds on top, so one call takes at most 150 seconds by default and 180 at the highest setting.
 
 - **It does not delay a normal alert.** The message is handed to VoIP.ms at once; the relay only waits for the confirmation, and moves on as soon as it arrives.
-- **Too low a value risks duplicate texts.** If the relay stops waiting before VoIP.ms answers, it does not know whether the message was accepted. It looks the message up first, but if that lookup is also too slow, it sends again.
-- **Polling pauses while a call is waiting.** The relay does one thing at a time, so VRM is not polled, and messages queued behind the call wait. While VoIP.ms does not answer at all, each due message can hold the relay for up to twice the setting (a lookup, then a retry), plus the time to connect. Lower the setting if you would rather have more frequent polling than fewer duplicates.
+- **Too low a value risks duplicate texts.** If VoIP.ms accepts a message but answers later than the setting, the relay never learns the message id, cannot confirm the message, and sends it again within the retry limit. The default makes this rare; it does not rule it out.
+- **Everything else waits while a call is waiting.** The relay does one thing at a time: polling VRM, reminders, other messages and the health document all wait. While VoIP.ms does not answer, each due message can hold the cycle for up to the call limit above, or twice that for a retry that is looked up first. Several due messages add up. Lower the setting if you would rather poll more regularly than avoid duplicates.
 
-The setting needs no change to `stop_grace_period` in the Compose file, which already covers the maximum.
+The `stop_grace_period` in the Compose example covers one call at the highest setting, so it need not change with this one. If several slow messages are due when the container is stopped, it may be killed before they are all sent; they are stored, and are sent after the restart.
 
 ## Message length and cost
 
@@ -79,7 +79,7 @@ The setting needs no change to `stop_grace_period` in the Compose file, which al
 
 ## Ambiguous sends and reconciliation
 
-When the relay cannot tell whether VoIP.ms accepted a message (a timeout after the request was sent, an unreadable answer, an unknown status, or a restart in the middle of a send), it looks the message up with VoIP.ms's `getSMS` before retrying, and counts it as sent only on an exact match: the DID, the recipient and either the message id or, when a timeout left none, the exact text dated since the first attempt. If the lookup cannot prove either way, it retries, within the retry limit. A rare duplicate SMS is therefore possible, by design: the relay favours alerting over silence. The exact rules are in [notifications.md](notifications.md#voipms) and ADR 0002.
+When the relay cannot tell whether VoIP.ms accepted a message (a timeout after the request was sent, an unreadable answer, an unknown status, or a restart in the middle of a send), it looks the message up with VoIP.ms's `getSMS` before retrying, and counts it as sent only on an exact match of the message id, DID and recipient. If the lookup cannot prove either way, it retries, within the retry limit. After a timeout the message id is not known, so an accepted message is usually sent again. A rare duplicate SMS is therefore possible, by design: the relay favours alerting over silence. The exact rules are in [notifications.md](notifications.md#voipms) and ADR 0002.
 
 ## Troubleshooting
 
@@ -100,19 +100,6 @@ VoIP.ms reports most errors as HTTP 200 with a `status` other than `success`. Ea
 | `method_maintenance` | Yes | VoIP.ms maintenance. Retried. |
 | `sms_failed` | Yes | VoIP.ms could not send this time. Retried. |
 | `unrecognized`, `missing`, `malformed_response` | Reconciled | An answer the relay does not recognise. The send is treated as ambiguous: looked up, then retried if needed. |
-| `HttpStatusError`, `HttpTransportError`, `HttpTimeout` | Depends | An HTTP-level failure. Before the request was sent, it is retried; after, it is ambiguous and reconciled. Check the host's outbound HTTPS access. If `HttpTimeout` appears often with working access, VoIP.ms is slow: consider a higher `response_timeout_seconds`. |
-
-A `provider.reconcile` record has the lookup's `outcome` and one of these reasons:
-
-| `reason` | Outcome | Meaning |
-|---|---|---|
-| `id_match`, `text_match` | delivered | The message was found; it is not sent again. |
-| `no_sms` | not delivered (unknown if the id was known) | VoIP.ms has no message to that number for those days. |
-| `text_not_found` | unknown | No message with this text to this recipient. |
-| `text_too_early` | unknown | The text was found, but only dated before the first attempt. If you received the message once and then again, compare the relay host's clock, and the times VoIP.ms shows, with UTC. |
-| `text_undated` | unknown | The text was found, but its date could not be read. |
-| `attempt_time_unknown` | unknown | The relay lost the time of its attempts, after state corruption. |
-| `id_not_found`, `id_route_mismatch` | unknown | The known id was not returned, or belongs to another number. |
-| `lookup_failed` | unknown | `getSMS` itself failed or timed out. |
+| `HttpStatusError`, `HttpTransportError`, `HttpTimeout` | Depends | An HTTP-level failure. Before the request was sent, it is retried; after, it is ambiguous and reconciled. Check the host's outbound HTTPS access. If `HttpTimeout` appears often although access works, VoIP.ms is slow: consider a higher `response_timeout_seconds`. |
 
 If messages show `provider.delivered` but never arrive, check the DID's messaging registration status and the VoIP.ms SMS log in the portal: carrier filtering happens after VoIP.ms accepts a message.
