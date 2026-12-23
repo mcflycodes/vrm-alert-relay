@@ -241,6 +241,8 @@ class DeliveryEngine:
         self._records: dict[DeliveryKey, DeliveryRecord] = {}
         self._active: set[DeliveryKey] = set()
         self._due: dict[DeliveryKey, float] = {}
+        # As first taken into memory; a record changed since is another object.
+        self._inferred: dict[DeliveryKey, DeliveryRecord] = {}
         self._dirty_records: set[DeliveryKey] = set()
         self._journaled: dict[DeliveryKey, DeliveryRecord] = {}
         self._rule_states: dict[str, RuleState] = {}
@@ -318,7 +320,15 @@ class DeliveryEngine:
     def _adopt(self, record: DeliveryRecord, wall: datetime, mono: float) -> bool:
         """Take a stored record into memory; True if it was interrupted mid-send."""
         current = self._records.get(record.key)
-        if current is not None and current.progress() >= record.progress():
+        # A stored outcome beats an interruption that was only inferred, from an
+        # older copy of the same attempt, unless that was acted on since.
+        settled = (
+            current is not None
+            and current is self._inferred.get(record.key)
+            and record.attempts == current.attempts
+            and record.status is not DeliveryStatus.IN_FLIGHT
+        )
+        if current is not None and not settled and current.progress() >= record.progress():
             return False
         if record.kind is DeliveryKind.NOTICE:
             # History only: a storage notice is never sent again after a restart.
@@ -333,18 +343,21 @@ class DeliveryEngine:
             # the last allowed attempt, it is owed one more, or the alert could
             # be lost. Only at the ceiling, never above it, so a crash during
             # the extra attempt grants no other.
-            self._put(
-                replace(
-                    record,
-                    status=DeliveryStatus.AMBIGUOUS,
-                    next_attempt_at=wall,
-                    recovered=record.attempts == self._retry.max_attempts,
-                ),
-                mono,
+            inferred = replace(
+                record,
+                status=DeliveryStatus.AMBIGUOUS,
+                next_attempt_at=wall,
+                recovered=record.attempts == self._retry.max_attempts,
             )
+            self._put(inferred, mono)
+            self._inferred[record.key] = inferred
             return True
         self._records[record.key] = record
-        if not record.status.terminal:
+        if record.status.terminal:
+            # It may have been queued from an older copy.
+            self._active.discard(record.key)
+            self._due.pop(record.key, None)
+        else:
             self._active.add(record.key)
             self._due[record.key] = self._restored_due(record, wall, mono)
         return False
