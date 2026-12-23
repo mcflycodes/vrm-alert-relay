@@ -1,7 +1,7 @@
 """The weekly published-image scan: Trivy reports in, one GitHub issue out.
 
-Runs the script's ``main`` against a small stateful stand-in for GitHub's issue
-API on 127.0.0.1. All findings are fictitious.
+Runs the script's ``main`` against a small stateful stand-in for GitHub's API on
+127.0.0.1. All findings are fictitious.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ import importlib.util
 import json
 import re
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlsplit
@@ -26,7 +27,7 @@ IMAGE = "ghcr.io/example-owner/example-relay"
 DIGEST = "sha256:" + "a" * 64
 OWNER = "example-owner"
 BOT = {"login": "github-actions[bot]", "type": "Bot"}
-MARKER = f"<!-- published-image-scan fingerprint={'0' * 64} -->"
+MARKER = f"<!-- published-image-scan fingerprint={'0' * 64} -->\n"
 
 
 def _load_script() -> Any:
@@ -50,13 +51,14 @@ class FakeGitHub:
         self.comments: list[tuple[int, str]] = []
         self.writes: list[str] = []
         self.assignable = True
+        self.latest = "v1.2.3"
         self.fail: str | None = None  # "METHOD path-suffix" to answer with 502
         self.server = LocalServer(self._respond)
 
     def add(self, **fields: Any) -> dict[str, Any]:
         issue = {
             "number": len(self.issues) + 1,
-            "title": "An issue",
+            "title": scan_script.TITLE,
             "state": "open",
             "user": BOT,
             "assignees": [{"login": OWNER}],
@@ -71,7 +73,7 @@ class FakeGitHub:
         method, target, _ = head.decode().split("\r\n")[0].split(" ")
         assert b"Bearer fictitious-token" in head
         url = urlsplit(target)
-        path = url.path.removeprefix("/repos/example-owner/example-relay/issues")
+        path = url.path.removeprefix("/repos/example-owner/example-relay")
         data = json.loads(body) if body else {}
         if method != "GET":
             self.writes.append(f"{method} {path}")
@@ -80,6 +82,9 @@ class FakeGitHub:
         return http_response(body=json.dumps(self._answer(method, path, url.query, data)).encode())
 
     def _answer(self, method: str, path: str, query: str, data: dict[str, Any]) -> Any:
+        if path == "/releases/latest":
+            return {"tag_name": self.latest}
+        path = path.removeprefix("/issues")
         if method == "GET":
             # The creator filter is ignored, so the script's own check is tested.
             params = {key: values[0] for key, values in parse_qs(query).items()}
@@ -118,6 +123,12 @@ class Run:
         self.reports.mkdir()
         self.summary = directory / "summary.md"
         self._capsys = capsys
+        self.write_database(timedelta(hours=6))
+
+    def write_database(self, age: timedelta) -> None:
+        updated = (datetime.now(UTC) - age).isoformat().replace("+00:00", "123Z")  # nanoseconds
+        version = {"Version": "0.75.0", "VulnerabilityDB": {"UpdatedAt": updated}}
+        (self.reports / "trivy-version.json").write_text(json.dumps(version))
 
     def write(self, arch: str, *findings: dict[str, Any], **changes: Any) -> None:
         report = {**_report(arch, *findings), **changes}
@@ -170,15 +181,16 @@ def _set_release(monkeypatch: pytest.MonkeyPatch, reports: Path, release: str) -
 def _finding(
     number: int = 1, package: str = "libexample", status: str = "fixed", **changes: Any
 ) -> dict[str, Any]:
-    return {
+    finding = {
         "VulnerabilityID": f"CVE-2000-{number:04}",
         "PkgName": package,
         "InstalledVersion": "1.0-r0",
-        "FixedVersion": "1.0-r1" if status == "fixed" else "",
         "Status": status,
         "Severity": "HIGH",
-        **changes,
     }
+    if status == "fixed":
+        finding["FixedVersion"] = "1.0-r1"
+    return {**finding, **changes}
 
 
 def _report(arch: str, *findings: dict[str, Any]) -> dict[str, Any]:
@@ -193,10 +205,15 @@ def _report(arch: str, *findings: dict[str, Any]) -> dict[str, Any]:
             {
                 "Class": "os-pkgs",
                 "Type": "wolfi",
-                "Packages": [{"Name": "libexample"}],
-                "Vulnerabilities": list(findings),
+                "Packages": [{"Name": "libexample", "Version": "1.0-r0"}],
+                # Trivy leaves an empty list out.
+                **({"Vulnerabilities": list(findings)} if findings else {}),
             },
-            {"Class": "lang-pkgs", "Type": "python-pkg", "Packages": [{"Name": "example"}]},
+            {
+                "Class": "lang-pkgs",
+                "Type": "python-pkg",
+                "Packages": [{"Name": "example", "Version": "1.0"}],
+            },
         ],
     }
 
@@ -209,7 +226,7 @@ def test_findings_open_one_assigned_issue(run: Run, github: FakeGitHub) -> None:
 
     output = run()
 
-    assert output.startswith("::warning::v1.2.3 on 2 platforms: 2 vulnerabilities in 1 package")
+    assert output.startswith("::warning::v1.2.3: 2 vulnerability ID(s) in 1 package(s) with a fix")
     (issue,) = github.issues
     assert issue["assignees"] == [{"login": OWNER}]
     body = issue["body"]
@@ -238,7 +255,7 @@ def test_same_findings_notify_nobody(run: Run, github: FakeGitHub) -> None:
     github.issues[0]["body"] = github.issues[0]["body"].replace("\n", "\r\n")
 
     run.write_both(_finding(2), _finding(1))  # order does not matter
-    assert "already up to date" in run()
+    assert "No change to #1." in run()
 
     assert github.writes == []
 
@@ -261,8 +278,8 @@ def test_changed_findings_comment_and_update(run: Run, github: FakeGitHub) -> No
     run()
 
     run.write_both(_finding(1), _finding(2))
-    assert "updated issue #1" in run()
-    assert "already up to date" in run()
+    assert "Updated #1." in run()
+    assert "No change to #1." in run()
 
     assert len(github.issues) == 1
     ((number, comment),) = github.comments
@@ -278,6 +295,7 @@ def test_a_new_release_with_the_same_findings_is_a_change(
     run()
 
     _set_release(monkeypatch, run.reports, "v1.2.4")
+    github.latest = "v1.2.4"
     run()
 
     assert len(github.issues) == 1
@@ -288,7 +306,7 @@ def test_a_new_release_with_the_same_findings_is_a_change(
 def test_a_failed_description_update_repeats_the_comment(run: Run, github: FakeGitHub) -> None:
     github.add()
     run.write_both(_finding(1))
-    github.fail = "PATCH /1"
+    github.fail = "PATCH /issues/1"
     run.fails()
     github.fail = None
 
@@ -298,28 +316,84 @@ def test_a_failed_description_update_repeats_the_comment(run: Run, github: FakeG
 
 
 @pytest.mark.parametrize("findings", [[], [_finding(1, status="affected")]])
-def test_a_clean_scan_comments_and_closes(
+def test_a_clean_scan_writes_nothing(
     run: Run, github: FakeGitHub, findings: list[dict[str, Any]]
 ) -> None:
-    github.add()
     run.write_both(*findings)
+    assert "No issue is open." in run()
 
+    github.add()
     output = run()
 
     assert "::" not in output
-    assert "closed 1 issue(s)" in output
-    assert github.writes == ["POST /1/comments", "PATCH /1"]
-    assert (github.issues[0]["state"], github.issues[0]["state_reason"]) == ("closed", "completed")
-    assert "no HIGH or CRITICAL findings" in run.summary.read_text()
+    assert "Still open: #1. Close once every deployment is upgraded." in output
+    assert "Still open: #1." in run.summary.read_text()
+    assert all(request.startswith(b"GET ") for request in github.server.requests)
+    assert github.issues[0]["state"] == "open"
 
-    assert "no issue needed" in run()
-    assert len(github.comments) == 1
+
+def test_a_superseded_release_changes_nothing(run: Run, github: FakeGitHub) -> None:
+    github.add()
+    run.write_both(_finding(1))
+    github.latest = "v1.2.4"
+    assert "v1.2.3 is no longer the latest release" in run.fails()
+    assert github.writes == []
+
+
+@pytest.mark.parametrize("age", [timedelta(days=3, minutes=1), timedelta(minutes=-11)])
+def test_a_database_that_is_not_recent_fails(run: Run, github: FakeGitHub, age: timedelta) -> None:
+    run.write_both()
+    run.write_database(age)
+    assert "database is not recent" in run.fails()
+    assert github.server.requests == []
+
+
+@pytest.mark.parametrize("age", [timedelta(days=2, hours=23), timedelta(minutes=-9)])
+def test_a_recent_database_passes(run: Run, age: timedelta) -> None:
+    run.write_both()
+    run.write_database(age)
+    run()
+
+
+@pytest.mark.parametrize(
+    "version",
+    [
+        None,
+        {"Version": "0.75.0"},
+        {"VulnerabilityDB": {}},
+        {"VulnerabilityDB": {"UpdatedAt": "yesterday"}},
+        {"VulnerabilityDB": {"UpdatedAt": datetime.now(UTC).replace(tzinfo=None).isoformat()}},
+    ],
+)
+def test_a_database_of_unknown_age_fails(
+    run: Run, github: FakeGitHub, version: dict[str, Any] | None
+) -> None:
+    run.write_both()
+    file = run.reports / "trivy-version.json"
+    file.unlink()
+    if version is not None:
+        file.write_text(json.dumps(version))
+    assert "trivy-version.json: missing or malformed" in run.fails()
+    assert github.server.requests == []
+
+
+def test_of_two_issues_the_newest_is_used(run: Run, github: FakeGitHub) -> None:
+    github.add()
+    github.add()
+    run.write_both(_finding(1))
+
+    run()
+
+    assert github.issues[0]["body"] == MARKER
+    assert "CVE-2000-0001" in github.issues[1]["body"]
+    assert [number for number, _ in github.comments] == [2]
+    assert "Updated #2. Also open: #1." in run.summary.read_text()
 
 
 def test_findings_after_closing_open_a_new_issue(run: Run, github: FakeGitHub) -> None:
     github.add(state="closed")
     run.write_both(_finding(1))
-    assert "opened issue #2" in run()
+    assert "Opened #2." in run()
 
 
 @pytest.mark.parametrize(
@@ -328,6 +402,9 @@ def test_findings_after_closing_open_a_new_issue(run: Run, github: FakeGitHub) -
         {"user": {"login": "example-stranger", "type": "User"}},
         {"user": {"login": "github-actions[bot]", "type": "User"}},
         {"pull_request": {}},
+        {"title": "Another workflow's issue"},
+        {"body": f"Quoted from another issue:\n{MARKER}"},
+        {"body": f"> {MARKER}"},
         {"body": "No marker"},
         {"body": None},
     ],
@@ -341,16 +418,15 @@ def test_only_this_workflows_issue_is_trusted(
     assert github.writes == []
 
     run.write_both(_finding(1))
-    assert "opened issue #2" in run()
+    assert "Opened #2." in run()
 
 
 def test_the_issue_is_found_on_a_later_page(run: Run, github: FakeGitHub) -> None:
     for _ in range(100):
         github.add(pull_request={})
     github.add()
-    run.write_both()
-    run()
-    assert github.issues[100]["state"] == "closed"
+    run.write_both(_finding(1))
+    assert "Updated #101." in run()
 
 
 def test_an_unassigned_issue_is_assigned_again(run: Run, github: FakeGitHub) -> None:
@@ -387,13 +463,24 @@ def _broken(arch: str, *path: str | int, value: Any) -> dict[str, Any]:
         _broken("arm64", "Results", value=None),
         _broken("arm64", "Results", 0, "Packages", value=[]),
         _broken("arm64", "Results", 0, "Packages", value=None),
+        _broken("arm64", "Results", 0, "Packages", value="libexample"),
+        _broken("arm64", "Results", 0, "Packages", value=[{}]),
         _broken("arm64", "Results", 0, "Type", value="alpine"),
+        _broken("arm64", "Results", 1, value=_report("arm64")["Results"][0]),
+        _broken("arm64", "Results", 0, "Vulnerabilities", value=False),
+        _broken("arm64", "Results", 0, "Vulnerabilities", value=None),
         _broken("arm64", "Results", 0, "Vulnerabilities", value=["CVE-2000-0001"]),
         _broken("arm64", "Metadata", "OS", value=None),
         _broken("arm64", "Metadata", "OS", "Family", value="none"),
         _report("amd64"),
         _report("arm64", _finding(PkgName="")),
         _report("arm64", _finding(FixedVersion=["1.0"])),
+        _report("arm64", _finding(FixedVersion="")),
+        _report("arm64", _finding(Status=None)),
+        _report("arm64", _finding(Status="affected")),
+        _report("arm64", _finding(status="affected", Status="fixed")),
+        _report("arm64", _finding(VulnerabilityID=None)),
+        _report("arm64", _finding(InstalledVersion=" ")),
         _report("arm64", _finding(Severity="LOW\n::error::hostile")),
     ],
 )
@@ -408,24 +495,25 @@ def test_a_missing_or_malformed_report_changes_nothing(
 
     output = run.fails()
 
-    assert "linux/arm64" in output or "malformed report" in output
+    assert "linux-arm64.json: " in output
     assert "hostile" not in output
     assert github.server.requests == []
 
 
-@pytest.mark.parametrize("call", ["GET ", "POST /1/comments", "PATCH /1"])
+@pytest.mark.parametrize(
+    "call", ["GET /releases/latest", "GET /issues", "POST /issues/1/comments", "PATCH /issues/1"]
+)
 def test_a_github_error_fails_the_run(run: Run, github: FakeGitHub, call: str) -> None:
     github.add()
-    run.write_both()
+    run.write_both(_finding(1))
     github.fail = call
     assert "GitHub answered 502" in run.fails()
-    assert github.issues[0]["state"] == "open"
 
 
 def test_an_unreachable_github_fails_the_run(run: Run, github: FakeGitHub) -> None:
     run.write_both()
     github.server.close()
-    assert "GET issues failed" in run.fails()
+    assert "GET /releases/latest failed" in run.fails()
 
 
 def test_hostile_names_stay_inert(run: Run, github: FakeGitHub) -> None:
@@ -457,8 +545,9 @@ def test_the_description_and_comment_are_bounded(run: Run, github: FakeGitHub) -
             package=f"{n:05}" + "x" * 500,
             status=status,
             InstalledVersion="1" * 500,
-            FixedVersion="2" * 500,
             VulnerabilityID="C" * 500,
+            Severity="CRITICAL",
+            **({"FixedVersion": "2" * 500} if status == "fixed" else {}),
         )
         for n in range(1000)
         for status in ("fixed", "affected")

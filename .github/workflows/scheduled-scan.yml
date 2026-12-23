@@ -95,15 +95,17 @@ jobs:
               --scanners vuln --severity HIGH,CRITICAL --list-all-pkgs \
               --format json --output "$RUNNER_TEMP/reports/linux-${arch}.json" "$REFERENCE"
           done
+          # Names the vulnerability database the scans used, and its age.
+          "$RUNNER_TEMP/trivy" version --format json > "$RUNNER_TEMP/reports/trivy-version.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: published-image-reports
-          path: ${{ runner.temp }}/reports/linux-*.json
+          path: ${{ runner.temp }}/reports/*.json
           if-no-files-found: error
 
-  # Opens, updates or closes the issue that tells the maintainer. Skipped when the scan
-  # failed, so a scan that did not work never closes it. Findings leave the run green with
-  # a warning: red means the scan or the issue update did not work (ADR 0006).
+  # Opens or updates the issue that tells the maintainer, who closes it after upgrading.
+  # Skipped when the scan failed. Findings leave the run green with a warning: red means
+  # the scan or the issue update did not work (ADR 0006).
   report-published:
     needs: scan-published
     if: github.ref == 'refs/heads/main'
@@ -111,7 +113,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      issues: write # open, update and close the issue
+      issues: write # open and update the issue
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
