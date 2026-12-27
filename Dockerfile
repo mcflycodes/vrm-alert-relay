@@ -5,7 +5,7 @@
 # step, so the virtual environment matches the runtime's /usr/bin/python3.13. Wolfi packages
 # are not version-pinned, so rebuilds are not byte-identical; the SBOM records exact versions.
 
-FROM ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 AS uv
+FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
 
 FROM cgr.dev/chainguard/wolfi-base:latest@sha256:0832f44406b8c9adac5783a829e2cae1daa7a7f32f56e61135f13151995385fc AS build
 COPY --from=uv /uv /usr/local/bin/uv
